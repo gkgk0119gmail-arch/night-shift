@@ -1,0 +1,27 @@
+{
+  "name": "night-shift",
+  "version": "0.1.0",
+  "description": "Two agents that fix and verify SonarQube issues overnight and leave a morning report.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "fetch-issues": "node scripts/fetch-issues.ts",
+    "dry-run": "node scripts/dry-run.ts",
+    "crash-demo": "node scripts/crash-demo.ts",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.5.0",
+    "@future-agi/omega-sdk": "1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2"
+  }
+}

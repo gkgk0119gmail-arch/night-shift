@@ -1,0 +1,214 @@
+import {
+  AgentWorkflowRunner,
+  defineWorkflow,
+  OmegaRuntime,
+  toolStep,
+  type AgentWorkflowCheckpoint,
+  type JsonObject,
+  type ToolDefinition,
+} from "@future-agi/omega-core";
+import type { CheckpointFile } from "./checkpoint-file.ts";
+import type { ChildProcesses } from "./child-processes.ts";
+import type { IssueQueue, QueueItem } from "./issue-queue.ts";
+import type { LogEvent, NightLog } from "./night-log.ts";
+import { scopeProblem } from "./scope.ts";
+import { issuePath } from "./sonar-issues.ts";
+import { addedSuppressions } from "./suppression.ts";
+import type { TargetConfig } from "./target-config.ts";
+import { NeedsHumanError, type TargetRepo } from "./target-repo.ts";
+import { fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type TirionAgents } from "./tirion-agents.ts";
+
+export interface Night {
+  readonly config: TargetConfig;
+  readonly repo: TargetRepo;
+  readonly agents: TirionAgents;
+  readonly children: ChildProcesses;
+  readonly checkpoint: CheckpointFile;
+  readonly queue: IssueQueue;
+  readonly log: NightLog;
+  /** Saves the queue; called after each change to it. */
+  readonly save: () => void;
+}
+
+/** What each step hands to the next. Once `outcome` is set, the steps before `record` do nothing. */
+type Progress = {
+  issueKey: string | null;
+  commit: string | null;
+  outcome: "passed" | "rejected" | "needs_human" | null;
+  reason: string | null;
+};
+
+const TEST_TIMEOUT_MS = 10 * 60_000;
+
+const STEPS = { pick, fix, inspect, record };
+
+/** The step a checkpoint continues with, or null when its attempt is already recorded. */
+export function nextStep({ phase, scheduledNodeIds, completedNodeIds, nextNodeIds }: AgentWorkflowCheckpoint): keyof typeof STEPS | null {
+  // A failed checkpoint names no next nodes; resuming it repeats the node that failed.
+  const nodes = phase === "failed" ? scheduledNodeIds.filter((id) => !completedNodeIds.includes(id)) : nextNodeIds;
+  return (Object.keys(STEPS) as (keyof typeof STEPS)[]).find((step) => nodes.includes(step)) ?? null;
+}
+
+/** Works on the next issue until it is done or needs a person. Returns undefined when none is left. */
+export async function processNextIssue(night: Night): Promise<QueueItem | undefined> {
+  let item: QueueItem | undefined;
+  do item = await runAttempt(night);
+  while (item?.status === "pending"); // A rejected issue keeps its place, so the next attempt picks it again.
+  return item;
+}
+
+/**
+ * Runs pick, fix, inspect and record once, one step per superstep, or finishes the attempt a checkpoint
+ * was saved for. An unexpected failure throws and keeps the checkpoint, so the next call repeats only
+ * the failed step and those after it.
+ */
+export async function runAttempt(night: Night): Promise<QueueItem | undefined> {
+  const tools = Object.entries(STEPS).map(([name, step]): ToolDefinition => ({
+    name,
+    description: `Night Shift ${name} step`,
+    inputSchema: { type: "object" },
+    // A step's input is the previous step's tool result, with its return value under `content`.
+    execute: async (input: JsonObject) => step(night, input["content"] as Progress),
+  }));
+  const { workflow } = defineWorkflow({ name: "night-shift-issue", steps: tools.map((tool) => toolStep(tool.name, tool)) });
+  const runtime = new OmegaRuntime();
+  for (const tool of tools) runtime.tools.register(tool);
+
+  // Every step is safe to repeat, so Omega's tool journal, which would refuse to repeat one, stays off.
+  const runner = new AgentWorkflowRunner({
+    runtime,
+    journal: false,
+    onEvent: ({ kind, checkpoint }) => {
+      if (kind === "workflow.checkpointed" && checkpoint) night.checkpoint.save(checkpoint);
+    },
+  });
+  const checkpoint = night.checkpoint.load();
+  const input = { input: {} };
+  const run = checkpoint ? await runner.resume(workflow, input, { checkpoint }) : await runner.run(workflow, input);
+  if (run.status !== "succeeded") {
+    const failed = run.steps.findLast((step) => step.status === "failed");
+    throw new Error(`Workflow ${run.status} at ${failed?.nodeId ?? "unknown step"}: ${failed?.error ?? "no details"}`);
+  }
+  // The result is saved by now. After a kill before this line, resuming changes nothing.
+  night.checkpoint.clear();
+  // The last one: a resumed run also lists the failed try it repeated. Steps from a checkpoint keep only `output`.
+  const output = run.steps.findLast((step) => step.nodeId === "record")?.output as JsonObject | undefined;
+  const recorded = output?.["content"] as Progress | undefined;
+  return recorded?.issueKey ? night.queue.get(recorded.issueKey) : undefined;
+}
+
+function pick(night: Night): Progress {
+  const item = night.queue.pick();
+  if (!item) return { issueKey: null, commit: null, outcome: null, reason: null };
+  night.save();
+  const path = issuePath(item.issue);
+  const problem = scopeProblem(night.config, path, (file) => [night.repo.read(file)]);
+  logStep(night, item.issue.key, "pick", { result: problem ? "needs_human" : "ok", ...(problem ? { message: problem } : {}) });
+  return { issueKey: item.issue.key, commit: null, outcome: problem ? "needs_human" : null, reason: problem ?? null };
+}
+
+async function fix(night: Night, progress: Progress): Promise<Progress> {
+  if (!progress.issueKey || progress.outcome) return progress;
+  const { repo, agents } = night;
+  const { issue, rejections, lastRejectionReason } = current(night, progress.issueKey);
+  const attempt = rejections + 1;
+  const fail = (reason: string, costUsd: number | null = null): Progress => {
+    logStep(night, issue.key, "fix", { agent: "fixer", result: "error", costUsd, message: reason });
+    return { ...progress, outcome: "rejected", reason };
+  };
+
+  try {
+    const { worktree, base, commit: existing } = repo.prepareFix(issue.key, attempt);
+    if (existing) {
+      logStep(night, issue.key, "fix", { result: "ok", message: `Reused fix commit ${existing}` });
+      return { ...progress, commit: existing };
+    }
+    const main = repo.mainTip();
+    const reply = await agents.run("fixer", worktree, fixerTask(issue, issuePath(issue), lastRejectionReason));
+    if (reply.error !== undefined) return fail(reply.error, reply.costUsd);
+    if (repo.mainTip() !== main) return fail("The target's main branch moved while the Fixer ran", reply.costUsd);
+    if (repo.head(worktree) !== base) return fail("The Fixer changed the branch history", reply.costUsd);
+    const commit = repo.commitFix(worktree, issue, attempt);
+    if (!commit) return fail("The Fixer changed nothing", reply.costUsd);
+    logStep(night, issue.key, "fix", { agent: "fixer", result: "ok", costUsd: reply.costUsd, message: `Created fix commit ${commit}` });
+    return { ...progress, commit };
+  } catch (error) {
+    if (!(error instanceof NeedsHumanError)) throw error;
+    logStep(night, issue.key, "fix", { result: "needs_human", message: error.message });
+    return { ...progress, outcome: "needs_human", reason: error.message };
+  }
+}
+
+async function inspect(night: Night, progress: Progress): Promise<Progress> {
+  const { issueKey, commit, outcome } = progress;
+  if (!issueKey || !commit || outcome) return progress;
+  const { repo, agents } = night;
+  const { issue } = current(night, issueKey);
+  const base = repo.parent(commit);
+  const finish = (verdict: "passed" | "rejected", reason: string, entry: Partial<LogEvent> = {}): Progress => {
+    logStep(night, issueKey, "inspect", { result: verdict, message: reason, ...entry });
+    return { ...progress, outcome: verdict, reason };
+  };
+
+  const changed = repo.changedFiles(base, commit);
+  const versions = (path: string) => [repo.read(path, base), repo.read(path, commit)];
+  const problems = changed.flatMap((path) => scopeProblem(night.config, path, versions) ?? []);
+  if (problems.length > 0) return finish("rejected", `The fix touched files it may not change: ${problems.join("; ")}`);
+  const suppressions = changed.flatMap((path) => addedSuppressions(repo.read(path, base) ?? "", repo.read(path, commit) ?? ""));
+  if (suppressions.length > 0) return finish("rejected", `The fix suppresses a check instead of fixing the code: ${suppressions.join("; ")}`);
+
+  const worktree = repo.openWorktree(issueKey);
+  repo.reset(worktree, commit);
+  const failure = await runTests(night, worktree);
+  if (failure !== undefined) return finish("rejected", failure);
+  repo.reset(worktree, commit); // Remove files the tests left, so the Inspector sees exactly the fix.
+
+  const reply = await agents.run("inspector", worktree, inspectorTask(issue, issuePath(issue), repo.diff(base, commit)));
+  const entry = { agent: "inspector", costUsd: reply.costUsd } as const;
+  if (reply.text === undefined) return finish("rejected", reply.error ?? "The Inspector failed", { ...entry, result: "error" });
+  if (repo.head(worktree) !== commit || !repo.isClean(worktree)) {
+    return finish("rejected", "The Inspector changed files, so its verdict does not count", { ...entry, result: "error" });
+  }
+  const verdict = parseVerdict(reply.text);
+  if (!verdict) return finish("rejected", "The Inspector gave no valid verdict", { ...entry, result: "error" });
+  return finish(verdict.verdict, verdict.reason, entry);
+}
+
+function record(night: Night, progress: Progress): Progress {
+  const { issueKey, outcome } = progress;
+  if (!issueKey) return progress;
+  // This step logs, then saves. When a kill makes it repeat, neither may happen twice.
+  const { status, rejections } = current(night, issueKey);
+  if (status !== "in_progress") return progress;
+  const attempt = rejections + 1;
+  const reason = progress.reason ?? "No reason given";
+  const item =
+    outcome === "passed" ? night.queue.pass(issueKey)
+    : outcome === "needs_human" ? night.queue.escalate(issueKey, reason)
+    : night.queue.reject(issueKey, reason);
+  const result = item.status === "done" ? "passed" : item.status === "needs_human" ? "needs_human" : "rejected";
+  const logged = night.log.has((entry) => entry.event === "step" && entry.step === "record" && entry.issueKey === issueKey && entry.attempt === attempt);
+  if (!logged) logStep(night, issueKey, "record", { result, attempt, message: reason });
+  night.save();
+  return progress;
+}
+
+/** Returns why the tests did not pass, or undefined when they did. */
+async function runTests({ config, children }: Night, worktree: string): Promise<string | undefined> {
+  const { exitCode, timedOut, stdout, stderr } = await children.track("test run", config.testCommand, (launch) =>
+    inWorktreeSandbox(worktree, (sandbox) => sandbox.run({ ...launch, timeoutMs: TEST_TIMEOUT_MS })),
+  );
+  if (exitCode === 0 && !timedOut) return undefined;
+  const output = `${stdout}\n${stderr}`.trim().slice(-2000);
+  return `Tests ${timedOut ? "timed out" : `failed with exit code ${exitCode}`}:\n${output}`;
+}
+
+function current(night: Night, key: string): QueueItem {
+  const item = night.queue.get(key);
+  if (!item) throw new Error(`Issue ${key} is not in the queue`);
+  return item;
+}
+
+function logStep(night: Night, issueKey: string, step: NonNullable<LogEvent["step"]>, entry: Partial<LogEvent>): void {
+  night.log.write({ attempt: current(night, issueKey).rejections + 1, ...entry, event: "step", issueKey, step });
+}

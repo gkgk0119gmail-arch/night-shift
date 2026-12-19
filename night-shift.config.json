@@ -1,0 +1,23 @@
+{
+  "path": "targets/3dog",
+  "baseBranch": "night-base",
+  "testCommand": ["targets/venv/bin/python", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+  "tests": {
+    "ariadne3d/eval3d.py": "tests/test_eval3d.py",
+    "ariadne3d/ground_truth_node_manager.py": "tests/test_ground_truth_node_manager.py",
+    "ariadne3d/nets.py": "tests/test_nets.py",
+    "ariadne3d/node_manager.py": "tests/test_node_manager.py",
+    "ariadne3d/utils.py": "tests/test_utils.py",
+    "go2_lab/exploration/dense_planner.py": "tests/test_dense_planner.py",
+    "tools/compose_video.py": "tests/test_compose_video.py",
+    "tools/eval_exploration.py": "tests/test_eval_exploration.py",
+    "tools/make_figures.py": "tests/test_make_figures.py",
+    "tools/map3d_viewer.py": "tests/test_map3d_viewer.py",
+    "tools/snapshots_to_gif.py": "tests/test_snapshots_to_gif.py"
+  },
+  "outOfScope": {
+    "ariadne3d/driver3d.py": "its training loop runs only on a CUDA GPU",
+    "go2_lab/exploration/ariadne_planner.py": "it needs third_party/ARiADNE-ROS-Planner, which is not in the repository"
+  },
+  "excludedImports": ["isaaclab", "isaacsim", "omni", "pxr", "carb", "warp"]
+}

@@ -1,0 +1,22 @@
+node_modules/
+.npm-cache/
+dist/
+coverage/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Omega runtime data
+.omega
+
+# Cloned target repositories and their worktrees
+/targets/
+
+# Night Shift runtime output
+/logs/
+*.log
+/state/
+
+.DS_Store

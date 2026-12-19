@@ -1,0 +1,152 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { writeFileAtomicSync } from "@future-agi/omega-core";
+
+export interface Launch {
+  readonly command: string;
+  readonly args: string[];
+}
+
+/**
+ * Runs in front of every command. It stays the leader of the process group Omega creates, so its pid is
+ * the group id and its command line keeps naming the record for as long as the command runs.
+ *
+ * - It claims the record by renaming it. If the claim fails, the command never starts: either a restart
+ *   withdrew the record after Night Shift was killed, or the record could not be written.
+ * - The trap keeps it alive while the command handles a stop signal.
+ * - If Night Shift is gone when the command ends, it stops whatever the command left in the group.
+ */
+const LAUNCHER = [
+  'record=$1; shift; echo "$$ $(date +%s)" > "$record.pending/process" && mv "$record.pending" "$record.running" || exit 125',
+  'trap : TERM INT HUP; "$@"; status=$?; kill -0 $PPID 2>/dev/null || kill -KILL 0; exit $status',
+].join("; ");
+
+/** Allowed difference between a recorded start and the one `ps` reports in whole seconds. */
+const START_TOLERANCE_MS = 3_000;
+const STOP_GRACE_MS = 5_000;
+
+interface ProcessInfo {
+  readonly pid: number;
+  readonly group: number;
+  readonly startedAt: number;
+  readonly command: string;
+}
+
+/**
+ * Durable records of the process groups Night Shift starts, so a restart can stop what a SIGKILL left.
+ *
+ * Omega does not expose a child's pid in its public API, and a pid saved after the spawn would be lost
+ * by a kill in between. So the record exists before the spawn, and the child adds its own pid to it.
+ */
+export class ChildProcesses {
+  readonly #dir: string;
+
+  constructor(dir: string) {
+    this.#dir = resolve(dir);
+  }
+
+  /** Runs a command that `start` spawns from the launch it is given. The record goes once `start` settles. */
+  async track<T>(name: string, [command, ...args]: readonly [string, ...string[]], start: (launch: Launch) => Promise<T>): Promise<T> {
+    const record = join(this.#dir, randomUUID());
+    writeFileAtomicSync(join(`${record}.pending`, "job.json"), JSON.stringify({ name, createdAt: Date.now() }));
+    try {
+      return await start({ command: "/bin/sh", args: ["-c", LAUNCHER, "night-shift-child", record, command, ...args] });
+    } finally {
+      if (!retire(record, "pending")) retire(record, "running");
+    }
+  }
+
+  /**
+   * Stops every process group an earlier Night Shift left running and returns their names. Throws
+   * when a process might be ours but cannot be proved to be; that process is not stopped.
+   */
+  async stopLeftovers(): Promise<string[]> {
+    mkdirSync(this.#dir, { recursive: true });
+    const stopped: string[] = [];
+    for (const entry of readdirSync(this.#dir)) {
+      const [token = "", status] = entry.split(".");
+      const record = join(this.#dir, token);
+      if (status === "done") rmSync(join(this.#dir, entry), { recursive: true, force: true });
+      if (status !== "pending" && status !== "running") continue;
+      // Retiring an unclaimed record keeps its child from ever starting the command.
+      if (status === "pending" && retire(record, "pending")) continue;
+      const name = await stopGroup(`${record}.running`, token);
+      if (name !== undefined) stopped.push(name);
+      retire(record, "running");
+    }
+    return stopped;
+  }
+}
+
+/** Stops the recorded group. Returns its name, or undefined when it had already ended. */
+async function stopGroup(record: string, token: string): Promise<string | undefined> {
+  const { name, createdAt } = JSON.parse(readFileSync(join(record, "job.json"), "utf8")) as { name: string; createdAt: number };
+  const [pid = NaN, claimedSeconds = NaN] = readFileSync(join(record, "process"), "utf8").trim().split(" ").map(Number);
+  if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(claimedSeconds)) throw new Error(`Unreadable process record: ${record}`);
+
+  const processes = listProcesses();
+  const leader = processes.find((process) => process.pid === pid);
+  if (!leader && !processes.some((process) => process.group === pid)) return undefined;
+
+  // The pid was ours from its start until the claim, so any later owner of it started after the claim.
+  const startMatches =
+    leader !== undefined &&
+    leader.startedAt >= createdAt - START_TOLERANCE_MS &&
+    leader.startedAt <= claimedSeconds * 1000 + START_TOLERANCE_MS;
+  const commandMatches = leader?.command.includes(token) === true;
+  if (leader && !startMatches && !commandMatches) return undefined; // The pid now belongs to someone else.
+  if (!startMatches || !commandMatches || leader?.group !== pid) {
+    throw new Error(
+      `Process group ${pid} may be the ${name} left by an earlier Night Shift, but that cannot be proved, so it was not stopped. ` +
+        "Check it, stop it if it is, then start again.",
+    );
+  }
+
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    signalGroup(pid, signal);
+    for (const deadline = Date.now() + STOP_GRACE_MS; Date.now() < deadline; await sleep(50)) {
+      if (!listProcesses().some((process) => process.group === pid)) return name;
+    }
+  }
+  throw new Error(`Could not stop the ${name} in process group ${pid}`);
+}
+
+/** Removes a record. The rename comes first, so a kill never leaves a half-deleted record that looks live. */
+function retire(record: string, status: "pending" | "running"): boolean {
+  try {
+    renameSync(`${record}.${status}`, `${record}.done`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  rmSync(`${record}.done`, { recursive: true, force: true });
+  return true;
+}
+
+function signalGroup(group: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-group, signal);
+  } catch (error) {
+    // ESRCH: already gone. EPERM: macOS reports this when only zombies are left. The caller checks.
+    if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
+/** Every live process. Elapsed time is used because it does not depend on locale or time zone. */
+function listProcesses(): ProcessInfo[] {
+  const fields = ["pid", "pgid", "stat", "etime", "command"].flatMap((field) => ["-o", `${field}=`]);
+  const output = execFileSync("ps", ["-axww", ...fields], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const now = Date.now();
+  const processes: ProcessInfo[] = [];
+  for (const line of output.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s+(.*)$/.exec(line);
+    if (!match || match[3]?.startsWith("Z")) continue;
+    const [days = 0, hours = 0, minutes = 0, seconds = 0] = match.slice(4, 8).map((part) => Number(part ?? 0));
+    const elapsedMs = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000;
+    processes.push({ pid: Number(match[1]), group: Number(match[2]), startedAt: now - elapsedMs, command: match[8] ?? "" });
+  }
+  return processes;
+}

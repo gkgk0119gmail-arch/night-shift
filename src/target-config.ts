@@ -1,0 +1,51 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+
+export interface TargetConfig {
+  /** Absolute path of the target repository's main checkout. */
+  readonly path: string;
+  /** Branch that fixes start from. Created from the target's main when missing. */
+  readonly baseBranch: string;
+  /** Program and arguments, run without a shell at the root of the worktree. */
+  readonly testCommand: readonly [string, ...string[]];
+  /** The only files an agent may change, each with the test file that pins its behavior. */
+  readonly tests: Readonly<Record<string, string>>;
+  /** Files that cannot be tested here, each with the reason. */
+  readonly outOfScope: Readonly<Record<string, string>>;
+  /** Top-level Python modules whose users cannot be verified without the simulator. */
+  readonly excludedImports: readonly string[];
+}
+
+/** Reads the config. A relative `path`, or a test program with a slash in it, starts from the config file's folder. */
+export function loadTargetConfig(filePath: string): TargetConfig {
+  const value = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown> | null;
+  const { path, baseBranch = "night-base", testCommand, tests, outOfScope = {}, excludedImports } = value ?? {};
+  if (typeof path !== "string" || path === "") throw new Error(`${filePath}: path must be a non-empty string`);
+  if (typeof baseBranch !== "string" || !/^\w[\w./-]*$/.test(baseBranch) || /^night(\/|$)/.test(baseBranch)) {
+    throw new Error(`${filePath}: baseBranch must be a branch name outside night/, which holds the fixes`);
+  }
+  const [program, ...args] = strings(filePath, "testCommand", testCommand);
+  if (!program) throw new Error(`${filePath}: testCommand must name a program`);
+  const folder = dirname(filePath);
+  return {
+    path: resolve(folder, path),
+    baseBranch,
+    testCommand: [program.includes("/") ? resolve(folder, program) : program, ...args],
+    tests: stringMap(filePath, "tests", tests),
+    outOfScope: stringMap(filePath, "outOfScope", outOfScope),
+    excludedImports: strings(filePath, "excludedImports", excludedImports),
+  };
+}
+
+function stringMap(filePath: string, name: string, value: unknown): Record<string, string> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${filePath}: ${name} must be an object`);
+  strings(filePath, name, Object.values(value));
+  return value as Record<string, string>;
+}
+
+function strings(filePath: string, name: string, value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item !== "")) {
+    throw new Error(`${filePath}: ${name} must be a list of non-empty strings`);
+  }
+  return value as string[];
+}
