@@ -2,12 +2,19 @@ import { createSandbox, createShellSubagentProfile, SubagentSupervisor, type San
 import type { ChildProcesses } from "./child-processes.ts";
 import type { Issue } from "./issue-queue.ts";
 
+/** Tirion's estimate, also for plan-covered use. When `costUsd` is null, `costMinUsd` is the part that is known. */
+export interface Cost {
+  readonly costUsd: number | null;
+  readonly costMinUsd?: number;
+}
+
 export interface AgentReply {
   /** The agent's final message, or undefined when the run did not complete. */
   readonly text: string | undefined;
   readonly error: string | undefined;
-  /** Tirion's estimate, also for plan-covered use. Null when it is unknown or incomplete. */
-  readonly costUsd: number | null;
+  /** What kept the agent from working, when that says nothing about the issue. */
+  readonly outage: string | undefined;
+  readonly cost: Cost;
 }
 
 export interface Verdict {
@@ -20,7 +27,20 @@ export interface TirionAgentsOptions {
   readonly command?: string;
   /** Time limit of one agent run. */
   readonly timeoutSeconds?: number;
+  /** Stops a running agent when it fires. */
+  readonly signal?: AbortSignal | undefined;
 }
+
+/**
+ * Words that mean trouble with the service, not with a fix. `exit_classification` is only `failure` for
+ * most of these. Seen from tirion 0.5.0: "plan is unavailable" without a sign-in, "didn't take the
+ * request" without a network. The others are from its documentation.
+ */
+const OUTAGES: readonly (readonly [RegExp, string])[] = [
+  [/quota exhausted|out of quota|limit (?:is )?reached/i, "plan usage limit"],
+  [/plan is unavailable|isn['’]t signed in|sign-in has expired|sign in (?:with|to)|signed in to another/i, "sign-in problem"],
+  [/didn['’]t take the request|couldn['’]t reach|connection[- ]lost|at capacity|rate limiting|had a server error/i, "connection or service problem"],
+];
 
 const READ_TOOLS = ["read_slice", "grep", "glob"];
 
@@ -49,14 +69,16 @@ export class TirionAgents {
   readonly #children: ChildProcesses;
   readonly #command: string;
   readonly #timeoutSeconds: number;
+  readonly #signal: AbortSignal | undefined;
 
-  constructor(children: ChildProcesses, { command = "tirion", timeoutSeconds = 900 }: TirionAgentsOptions = {}) {
+  constructor(children: ChildProcesses, { command = "tirion", timeoutSeconds = 900, signal }: TirionAgentsOptions = {}) {
+    this.#signal = signal;
     this.#children = children;
     this.#command = command;
     this.#timeoutSeconds = timeoutSeconds;
   }
 
-  async run(role: keyof typeof ROLES, worktree: string, task: string): Promise<AgentReply> {
+  async run(role: keyof typeof ROLES, issueKey: string, worktree: string, task: string): Promise<AgentReply> {
     const { name, runtime, access, tools } = ROLES[role];
     const command = [
       this.#command,
@@ -68,23 +90,26 @@ export class TirionAgents {
       ...["--deny-tool", "shell", "--no-subagents", "--no-memory-auto-save"],
     ] as const;
     const timeoutMs = this.#timeoutSeconds * 1000 + TIMEOUT_GRACE_MS;
-    const { status, result, error, message } = await this.#children.track(name, command, (launch) =>
+    const { status, result, error, message } = await this.#children.track({ name, issueKey }, command, (launch) =>
       inWorktreeSandbox(worktree, async (sandbox) => {
         const profile = createShellSubagentProfile({ id: role, name, runtime, ...launch, timeoutMs });
         // Omega writes the task to the command's stdin, which `--prompt -` reads.
-        const session = await this.#supervisor.start({ task, profile, sandbox });
+        const session = await this.#supervisor.start({ task, profile, sandbox, ...(this.#signal ? { signal: this.#signal } : {}) });
         return this.#supervisor.wait(session.id);
       }),
     );
     const reply = parseObject(result?.stdout ?? "");
-    const costUsd = await this.#cost(worktree, reply?.["session_id"]);
     const text = reply?.["final_text"];
     if (status === "succeeded" && reply?.["exit_classification"] === "success" && typeof text === "string") {
-      return { text, error: undefined, costUsd };
+      return { text, error: undefined, outage: undefined, cost: await this.#cost(issueKey, worktree, reply["session_id"]) };
     }
-    const detail = reply?.["error"] ?? message ?? error ?? result?.stderr.trim().slice(-500);
-    const reason = reply?.["exit_classification"] ?? status;
-    return { text: undefined, error: `${name} did not complete (${String(reason)}): ${describe(detail)}`, costUsd };
+    const detail = describe(reply?.["error"] ?? message ?? error ?? result?.stderr.trim().slice(-500));
+    const reason = String(reply?.["exit_classification"] ?? status);
+    const outage = findOutage(result?.exitCode, reason, detail);
+    // Without a single model step, an outage left nothing to price.
+    const free = outage !== undefined && (reply === undefined || reply["model_steps"] === 0);
+    const cost = free ? { costUsd: 0 } : await this.#cost(issueKey, worktree, reply?.["session_id"]);
+    return { text: undefined, error: `${name} did not complete (${reason}): ${detail}`, outage, cost };
   }
 
   dispose(): void {
@@ -92,17 +117,24 @@ export class TirionAgents {
   }
 
   /** `--prompt` does not document a cost in its result, so this reads the saved session. It calls no model. */
-  async #cost(worktree: string, sessionId: unknown): Promise<number | null> {
-    if (typeof sessionId !== "string") return null;
+  async #cost(issueKey: string, worktree: string, sessionId: unknown): Promise<Cost> {
+    if (typeof sessionId !== "string") return { costUsd: null, costMinUsd: 0 };
     const command = [this.#command, "sessions", "show", sessionId, "--json"] as const;
-    const { stdout } = await this.#children.track("cost lookup", command, (launch) =>
+    const { stdout } = await this.#children.track({ name: "cost lookup", issueKey }, command, (launch) =>
       inWorktreeSandbox(worktree, (sandbox) => sandbox.run({ ...launch, timeoutMs: 30_000 })),
     );
     const metadata = asObject(asObject(parseObject(stdout)?.["data"])?.["metadata"]);
     const micros = asObject(metadata?.["cost"])?.["estimated_usd_micros"];
     const complete = asObject(metadata?.["provider_call_pricing"])?.["status"] === "complete";
-    return complete && typeof micros === "number" && micros >= 0 ? micros / 1_000_000 : null;
+    const usd = typeof micros === "number" && micros >= 0 ? micros / 1_000_000 : undefined;
+    return complete && usd !== undefined ? { costUsd: usd } : { costUsd: null, costMinUsd: usd ?? 0 };
   }
+}
+
+function findOutage(exitCode: number | undefined, classification: string, detail: string): string | undefined {
+  if (exitCode === 75 || classification === "connection_lost") return "connection or service problem";
+  if (exitCode === 126 || exitCode === 127) return "tirion did not start";
+  return OUTAGES.find(([words]) => words.test(detail))?.[1];
 }
 
 /**

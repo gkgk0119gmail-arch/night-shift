@@ -71,12 +71,12 @@ test("finds excluded imports in every import form", () => {
 
 test("refuses a config that is missing or misuses a field", (t) => {
   const path = join(tempDir(t), "config.json");
-  const valid = { path: "x", testCommand: ["true"], tests: {}, excludedImports: [] };
+  const valid = { sonarProject: "org_x", path: "x", testCommand: ["true"], tests: {}, excludedImports: [] };
   writeFileSync(path, JSON.stringify(valid));
   assert.deepEqual(loadTargetConfig(path).testCommand, ["true"]);
   assert.equal(loadTargetConfig(path).baseBranch, "night-base");
 
-  for (const change of [{ path: "" }, { baseBranch: "night/x" }, { baseBranch: "--force" }, { testCommand: [] }, { testCommand: "pytest" }, { tests: undefined }, { tests: [] }, { tests: { "a.py": "" } }, { outOfScope: { "a.py": 1 } }, { excludedImports: undefined }]) {
+  for (const change of [{ sonarProject: "" }, { path: "" }, { baseBranch: "night/x" }, { baseBranch: "--force" }, { testCommand: [] }, { testCommand: "pytest" }, { tests: undefined }, { tests: [] }, { tests: { "a.py": "" } }, { outOfScope: { "a.py": 1 } }, { excludedImports: undefined }]) {
     writeFileSync(path, JSON.stringify({ ...valid, ...change }));
     assert.throws(() => loadTargetConfig(path), /config\.json: /, JSON.stringify(change));
   }

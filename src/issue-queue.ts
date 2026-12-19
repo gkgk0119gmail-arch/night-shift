@@ -80,9 +80,16 @@ export class IssueQueue {
     });
   }
 
-  /** Hands the issue in progress to a person without using up its retry. */
+  /** Hands an unfinished issue to a person without using up its retry. */
   escalate(key: string, reason: string): QueueItem {
-    return this.#update({ ...this.#inProgress(key), lastRejectionReason: reason, status: "needs_human" });
+    const item = this.#items.get(key);
+    const unfinished = item?.status === "pending" ? item : this.#inProgress(key);
+    return this.#update({ ...unfinished, lastRejectionReason: reason, status: "needs_human" });
+  }
+
+  /** The issue in progress, if there is one. */
+  active(): QueueItem | undefined {
+    return this.items().find((item) => item.status === "in_progress");
   }
 
   /** A copy of one item, or undefined for an unknown key. */

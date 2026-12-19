@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export interface TargetConfig {
+  /** The target's project key on SonarQube Cloud. */
+  readonly sonarProject: string;
   /** Absolute path of the target repository's main checkout. */
   readonly path: string;
   /** Branch that fixes start from. Created from the target's main when missing. */
@@ -19,7 +21,8 @@ export interface TargetConfig {
 /** Reads the config. A relative `path`, or a test program with a slash in it, starts from the config file's folder. */
 export function loadTargetConfig(filePath: string): TargetConfig {
   const value = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown> | null;
-  const { path, baseBranch = "night-base", testCommand, tests, outOfScope = {}, excludedImports } = value ?? {};
+  const { sonarProject, path, baseBranch = "night-base", testCommand, tests, outOfScope = {}, excludedImports } = value ?? {};
+  if (typeof sonarProject !== "string" || sonarProject === "") throw new Error(`${filePath}: sonarProject must be a non-empty string`);
   if (typeof path !== "string" || path === "") throw new Error(`${filePath}: path must be a non-empty string`);
   if (typeof baseBranch !== "string" || !/^\w[\w./-]*$/.test(baseBranch) || /^night(\/|$)/.test(baseBranch)) {
     throw new Error(`${filePath}: baseBranch must be a branch name outside night/, which holds the fixes`);
@@ -28,6 +31,7 @@ export function loadTargetConfig(filePath: string): TargetConfig {
   if (!program) throw new Error(`${filePath}: testCommand must name a program`);
   const folder = dirname(filePath);
   return {
+    sonarProject,
     path: resolve(folder, path),
     baseBranch,
     testCommand: [program.includes("/") ? resolve(folder, program) : program, ...args],

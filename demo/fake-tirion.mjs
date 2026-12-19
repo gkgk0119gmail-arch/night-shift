@@ -10,7 +10,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 
 if (args[0] === "sessions" && args[1] === "show" && args[3] === "--json") {
-  const metadata = { cost: { estimated_usd_micros: 120_000 }, provider_call_pricing: { status: "complete" } };
+  const complete = args[2] !== "sess_unpriced";
+  const metadata = {
+    cost: { estimated_usd_micros: complete ? 120_000 : 50_000 },
+    provider_call_pricing: { status: complete ? "complete" : "unknown" },
+  };
   console.log(JSON.stringify({ command: "sessions.show", data: { metadata } }));
   process.exit(0);
 }
@@ -56,9 +60,10 @@ for (const [path, contents] of Object.entries(reply.files ?? {})) {
 const failed = reply.failure !== undefined;
 console.log(JSON.stringify({
   schema_version: 1,
-  session_id: "sess_fake",
+  session_id: reply.unpriced ? "sess_unpriced" : "sess_fake",
   exit_code: failed ? 1 : 0,
   exit_classification: reply.failure ?? "success",
-  final_text: reply.text ?? "Done.",
+  // As in the real tirion, a run that never reached a model has no final text and no model steps.
+  ...(reply.error ? { error: reply.error, model_steps: 0 } : { final_text: reply.text ?? "Done.", model_steps: 1 }),
 }));
 process.exitCode = failed ? 1 : 0;

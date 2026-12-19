@@ -18,12 +18,18 @@ export interface PreparedFix {
 
 const MAIN = "refs/heads/main";
 
+/** The branch that collects every passed fix, beside the issue branches. */
+const COMBINED = "combined";
+
+const EMAIL = "night-shift@localhost";
+const IDENTITY = ["-c", "user.name=Night Shift Fixer", "-c", `user.email=${EMAIL}`];
+
 /** How long a git command that outlived a killed Night Shift may take to finish. */
 const GIT_FINISH_MS = 5_000;
 
 /**
- * Git access to the target repository. Every commit happens on `night/<issue key>` in a worktree
- * beside the main checkout. The base branch is created when missing and never moved after that.
+ * Git access to the target repository. Every commit happens on `night/<issue key>` or `night/combined`
+ * in a worktree beside the main checkout. The base branch is created when missing and never moved after that.
  * Nothing here checks out, commits to or pushes any other branch.
  */
 export class TargetRepo {
@@ -42,6 +48,10 @@ export class TargetRepo {
 
   mainTip(): string {
     return this.#commit(this.#root, MAIN);
+  }
+
+  baseTip(): string {
+    return this.#commit(this.#root, this.#base);
   }
 
   /** The file's content in a commit (the base branch by default), or undefined when it does not exist there. */
@@ -70,14 +80,44 @@ export class TargetRepo {
         return { worktree, base: this.parent(tip), commit: tip };
       }
     }
-    const base = this.#commit(this.#root, this.#base);
+    const base = this.baseTip();
     this.reset(worktree, base);
     return { worktree, base, commit: undefined };
   }
 
   /** Opens the issue's worktree, creating it and its branch when missing. */
   openWorktree(key: string): string {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(key)) throw new NeedsHumanError(`Issue key is not usable as a branch name: ${key}`);
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(key) || key === COMBINED) throw new NeedsHumanError(`Issue key is not usable as a branch name: ${key}`);
+    return this.#open(key);
+  }
+
+  /** The fix commit on an issue's branch, or undefined when the branch or the commit is gone. */
+  fixCommit(key: string): string | undefined {
+    return git(this.#root, "for-each-ref", branchRef(key)) === "" ? undefined : this.#findFix(key)?.commit;
+  }
+
+  /** Opens the worktree of `night/combined` with the branch at `tip`. Refuses to drop anyone else's commits. */
+  openCombined(tip: string): string {
+    const worktree = this.#open(COMBINED);
+    const committers = git(worktree, "log", "--format=%ce", `${tip}..HEAD`).split("\n").filter(Boolean);
+    if (committers.some((email) => email !== EMAIL)) throw new NeedsHumanError("Branch night/combined has commits that Night Shift did not make");
+    this.reset(worktree, tip);
+    return worktree;
+  }
+
+  /** Adds a commit on top of the worktree's branch. `empty` means the branch already has the change. */
+  cherryPick(worktree: string, commit: string): "picked" | "empty" | "conflict" {
+    try {
+      git(worktree, ...IDENTITY, "cherry-pick", commit);
+      return "picked";
+    } catch (error) {
+      if (git(worktree, "ls-files", "--unmerged") !== "") return "conflict";
+      if (existsSync(resolve(worktree, git(worktree, "rev-parse", "--git-path", "CHERRY_PICK_HEAD").trim())) && this.isClean(worktree)) return "empty";
+      throw error;
+    }
+  }
+
+  #open(key: string): string {
     const worktree = join(`${this.#root}-worktrees`, key);
     if (!existsSync(worktree)) {
       git(this.#root, "worktree", "prune");
@@ -108,7 +148,7 @@ export class TargetRepo {
     git(worktree, "add", "--all");
     git(
       worktree,
-      ...["-c", "user.name=Night Shift Fixer", "-c", "user.email=night-shift@localhost"],
+      ...IDENTITY,
       ...["commit", "--quiet", "-m", `Fix ${issue.rule}`],
       ...["-m", `Night-Shift-Issue: ${issue.key}\nNight-Shift-Attempt: ${attempt}`],
     );

@@ -10,13 +10,12 @@ try {
   const { values } = parseArgs({
     options: {
       config: { type: "string", default: "night-shift.config.json" },
-      project: { type: "string", default: "gkgk0119gmail-arch_3DOG_Go2-exploration" },
       out: { type: "string", default: "state/issues.json" },
     },
   });
   const config = loadTargetConfig(values.config);
   const repo = new TargetRepo(config.path, config.baseBranch);
-  const issues = await fetchOpenIssues(values.project);
+  const issues = await fetchOpenIssues(config.sonarProject);
   const list: IssueList = {
     fetchedAt: new Date().toISOString(),
     ...sortIssues(issues, (path) => scopeProblem(config, path, (file) => [repo.read(file)])),

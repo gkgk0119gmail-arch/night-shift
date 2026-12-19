@@ -10,6 +10,10 @@ export interface FakeReply {
   readonly text?: string;
   /** An `exit_classification` other than success. */
   readonly failure?: string;
+  /** The error text of a run that never reached a model. */
+  readonly error?: string;
+  /** Part of this run's cost stays unknown. */
+  readonly unpriced?: boolean;
   /** How long the fake agent works before it replies. */
   readonly slowMs?: number;
 }
@@ -62,11 +66,16 @@ export function createDemo(dir: string, scenario: Scenario): Demo {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
   const files = {
     "src/calc.py": "def add(a, b):\n    unused = 0\n    return a + b\n",
+    "src/text.py": "def up(s):\n    unused = 0\n    return s.upper()\n",
+    "src/area.py": "def area(r):\n    unused = 0\n    return 3 * r * r\n",
     "src/robot.py": "import os, omni.usd as usd\n\nunused = 0\n",
     "README.md": "# Demo target\n",
     "check.mjs": [
       'import { readFileSync } from "node:fs";',
       'if (!readFileSync("src/calc.py", "utf8").includes("return a + b")) throw new Error("add is broken");',
+      '// Two fixes can be fine alone and still break the tests together.',
+      'const clashing = ["src/text.py", "src/area.py"].filter((path) => readFileSync(path, "utf8").includes("clash"));',
+      'if (clashing.length === 2) throw new Error("text and area clash");',
       "",
     ].join("\n"),
   };
@@ -79,7 +88,8 @@ export function createDemo(dir: string, scenario: Scenario): Demo {
   git("-c", "user.name=Demo", "-c", "user.email=demo@localhost", "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Initial");
 
   const configPath = join(dir, "config.json");
-  const config = { path: "target", testCommand: [process.execPath, "check.mjs"], tests: { "src/calc.py": "check.mjs" }, excludedImports: ["omni"] };
+  const tests = { "src/calc.py": "check.mjs", "src/text.py": "check.mjs", "src/area.py": "check.mjs" };
+  const config = { sonarProject: "demo", path: "target", testCommand: [process.execPath, "check.mjs"], tests, excludedImports: ["omni"] };
   writeFileSync(configPath, JSON.stringify(config));
 
   const bin = join(dir, "bin");

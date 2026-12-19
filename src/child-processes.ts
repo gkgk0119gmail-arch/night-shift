@@ -28,6 +28,18 @@ const LAUNCHER = [
 const START_TOLERANCE_MS = 3_000;
 const STOP_GRACE_MS = 5_000;
 
+/** What a process group was started for. `issueKey` is null for work on the combined branch. */
+export interface Job {
+  readonly name: string;
+  readonly issueKey: string | null;
+}
+
+/** A process that may be ours but was left alone. `issueKey` is undefined when its record cannot be read. */
+export interface Unproven {
+  readonly issueKey: string | null | undefined;
+  readonly message: string;
+}
+
 interface ProcessInfo {
   readonly pid: number;
   readonly group: number;
@@ -49,9 +61,9 @@ export class ChildProcesses {
   }
 
   /** Runs a command that `start` spawns from the launch it is given. The record goes once `start` settles. */
-  async track<T>(name: string, [command, ...args]: readonly [string, ...string[]], start: (launch: Launch) => Promise<T>): Promise<T> {
+  async track<T>(job: Job, [command, ...args]: readonly [string, ...string[]], start: (launch: Launch) => Promise<T>): Promise<T> {
     const record = join(this.#dir, randomUUID());
-    writeFileAtomicSync(join(`${record}.pending`, "job.json"), JSON.stringify({ name, createdAt: Date.now() }));
+    writeFileAtomicSync(join(`${record}.pending`, "job.json"), JSON.stringify({ ...job, createdAt: Date.now() }));
     try {
       return await start({ command: "/bin/sh", args: ["-c", LAUNCHER, "night-shift-child", record, command, ...args] });
     } finally {
@@ -60,12 +72,13 @@ export class ChildProcesses {
   }
 
   /**
-   * Stops every process group an earlier Night Shift left running and returns their names. Throws
-   * when a process might be ours but cannot be proved to be; that process is not stopped.
+   * Stops every process group an earlier Night Shift left running and returns their names. One that
+   * might be ours but cannot be proved to be is left alone and reported, and its record is kept.
    */
-  async stopLeftovers(): Promise<string[]> {
+  async stopLeftovers(): Promise<{ stopped: string[]; unproven: Unproven[] }> {
     mkdirSync(this.#dir, { recursive: true });
     const stopped: string[] = [];
+    const unproven: Unproven[] = [];
     for (const entry of readdirSync(this.#dir)) {
       const [token = "", status] = entry.split(".");
       const record = join(this.#dir, token);
@@ -73,11 +86,23 @@ export class ChildProcesses {
       if (status !== "pending" && status !== "running") continue;
       // Retiring an unclaimed record keeps its child from ever starting the command.
       if (status === "pending" && retire(record, "pending")) continue;
-      const name = await stopGroup(`${record}.running`, token);
-      if (name !== undefined) stopped.push(name);
-      retire(record, "running");
+      try {
+        const name = await stopGroup(`${record}.running`, token);
+        if (name !== undefined) stopped.push(name);
+        retire(record, "running");
+      } catch (error) {
+        unproven.push({ issueKey: jobIssue(`${record}.running`), message: error instanceof Error ? error.message : String(error) });
+      }
     }
-    return stopped;
+    return { stopped, unproven };
+  }
+}
+
+function jobIssue(record: string): string | null | undefined {
+  try {
+    return (JSON.parse(readFileSync(join(record, "job.json"), "utf8")) as Job).issueKey;
+  } catch {
+    return undefined;
   }
 }
 
@@ -101,7 +126,7 @@ async function stopGroup(record: string, token: string): Promise<string | undefi
   if (!startMatches || !commandMatches || leader?.group !== pid) {
     throw new Error(
       `Process group ${pid} may be the ${name} left by an earlier Night Shift, but that cannot be proved, so it was not stopped. ` +
-        "Check it, stop it if it is, then start again.",
+        "Check it, and stop it if it is.",
     );
   }
 

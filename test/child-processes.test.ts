@@ -12,7 +12,7 @@ import { tempDir } from "./helpers.ts";
 /** Records a job and returns its launch, then never finishes it, as if Night Shift had been killed. */
 function abandon(dir: string, command: readonly [string, ...string[]]): Launch {
   const launches: Launch[] = [];
-  void new ChildProcesses(dir).track("job", command, (launch) => {
+  void new ChildProcesses(dir).track({ name: "job", issueKey: "A" }, command, (launch) => {
     launches.push(launch);
     return new Promise(() => {});
   });
@@ -41,7 +41,7 @@ test("stops a leftover group, including a child that ignores SIGTERM", async (t)
     assert.ok(Date.now() < deadline, "the job did not start");
   }
 
-  assert.deepEqual(await new ChildProcesses(children).stopLeftovers(), ["job"]);
+  assert.deepEqual(await new ChildProcesses(children).stopLeftovers(), { stopped: ["job"], unproven: [] });
 
   assert.equal(isAlive(Number(readFileSync(pidFile, "utf8"))), false);
   assert.deepEqual(readdirSync(children), []);
@@ -53,7 +53,7 @@ test("a child that had not started its command before the restart never starts i
   const proof = join(dir, "started");
   const launch = abandon(children, ["touch", proof]);
 
-  assert.deepEqual(await new ChildProcesses(children).stopLeftovers(), []);
+  assert.deepEqual(await new ChildProcesses(children).stopLeftovers(), { stopped: [], unproven: [] });
   const [code] = await once(spawnGroup(t, launch), "exit");
 
   assert.equal(code, 125);
@@ -66,18 +66,20 @@ test("never stops a process it cannot prove is ours", async (t) => {
   const record = (token: string, startedAt: number) => {
     const path = join(dir, `${token}.running`);
     mkdirSync(path);
-    writeFileSync(join(path, "job.json"), JSON.stringify({ name: "job", createdAt: startedAt }));
+    writeFileSync(join(path, "job.json"), JSON.stringify({ name: "job", issueKey: "A", createdAt: startedAt }));
     writeFileSync(join(path, "process"), `${stranger} ${Math.floor(startedAt / 1000)}\n`);
   };
 
   // Another start time and another command: the pid was reused, so our process is gone.
   record("reused", Date.now() - 3_600_000);
-  assert.deepEqual(await new ChildProcesses(dir).stopLeftovers(), []);
+  assert.deepEqual(await new ChildProcesses(dir).stopLeftovers(), { stopped: [], unproven: [] });
   assert.deepEqual(readdirSync(dir), []);
 
-  // Only one of the two matches: refuse to guess, and keep the record.
+  // Only one of the two matches: refuse to guess, say so, and keep the record.
   record("unclear", Date.now());
-  await assert.rejects(new ChildProcesses(dir).stopLeftovers(), /cannot be proved/);
+  const { stopped, unproven } = await new ChildProcesses(dir).stopLeftovers();
+  assert.deepEqual([stopped, unproven.map((one) => one.issueKey)], [[], ["A"]]);
+  assert.match(unproven[0]?.message ?? "", /cannot be proved/);
   assert.deepEqual(readdirSync(dir), ["unclear.running"]);
   assert.equal(isAlive(stranger), true);
 });

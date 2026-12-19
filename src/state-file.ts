@@ -2,12 +2,33 @@ import { readFileSync } from "node:fs";
 import { writeFileAtomicSync } from "@future-agi/omega-core";
 import type { IssueStatus, QueueItem } from "./issue-queue.ts";
 
+/** What a whole night was asked to do and where it stands. Saved before it starts, so a restart keeps the same end. */
+export interface NightPlan {
+  /** The run this plan belongs to. A later one-issue run keeps the plan, so the report can still be rebuilt. */
+  readonly runId: string;
+  readonly plannedEnd: string;
+  readonly checkMinutes: number;
+  readonly costLimitUsd: number;
+  readonly nextCheck: string;
+  readonly outOfScope: readonly { readonly key: string; readonly reason: string }[];
+}
+
+/** The branch night/combined: passed fixes on top of `base`, each kept or left out for a reason. */
+export interface Combined {
+  readonly base: string;
+  /** The last commit at which the tests passed. */
+  readonly tip: string;
+  readonly fixes: readonly { readonly key: string; readonly leftOut?: string }[];
+}
+
 export interface NightState {
   readonly version: 1;
   readonly runId: string;
   /** ISO 8601 time the night began; kept across restarts. */
   readonly startedAt: string;
   readonly queue: readonly QueueItem[];
+  readonly night?: NightPlan;
+  readonly combined?: Combined;
 }
 
 /** The state file exists but cannot be used. The file is left untouched for a person to look at. */
@@ -70,7 +91,23 @@ function findProblem(value: unknown): string | undefined {
   }
   if (!Array.isArray(value["queue"])) return "queue is not an array";
   const index = value["queue"].findIndex((item: unknown) => !isQueueItem(item));
-  return index === -1 ? undefined : `queue[${index}] is malformed`;
+  if (index !== -1) return `queue[${index}] is malformed`;
+  if (value["night"] !== undefined && !isPlan(value["night"])) return "night is malformed";
+  return value["combined"] === undefined || isCombined(value["combined"]) ? undefined : "combined is malformed";
+}
+
+function isPlan(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value["runId"] === "string" &&
+    ["plannedEnd", "nextCheck"].every((field) => !Number.isNaN(Date.parse(String(value[field])))) &&
+    ["checkMinutes", "costLimitUsd"].every((field) => typeof value[field] === "number" && value[field] > 0) &&
+    Array.isArray(value["outOfScope"])
+  );
+}
+
+function isCombined(value: unknown): boolean {
+  return isRecord(value) && typeof value["base"] === "string" && typeof value["tip"] === "string" && Array.isArray(value["fixes"]);
 }
 
 function isQueueItem(value: unknown): boolean {

@@ -11,6 +11,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
+    "night": "node scripts/night.ts",
+    "report": "node scripts/report.ts",
     "fetch-issues": "node scripts/fetch-issues.ts",
     "dry-run": "node scripts/dry-run.ts",
     "crash-demo": "node scripts/crash-demo.ts",

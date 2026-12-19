@@ -1,4 +1,5 @@
 {
+  "sonarProject": "gkgk0119gmail-arch_3DOG_Go2-exploration",
   "path": "targets/3dog",
   "baseBranch": "night-base",
   "testCommand": ["targets/venv/bin/python", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],

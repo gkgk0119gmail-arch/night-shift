@@ -16,7 +16,18 @@ import { issuePath } from "./sonar-issues.ts";
 import { addedSuppressions } from "./suppression.ts";
 import type { TargetConfig } from "./target-config.ts";
 import { NeedsHumanError, type TargetRepo } from "./target-repo.ts";
-import { fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type TirionAgents } from "./tirion-agents.ts";
+import { fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type AgentReply, type Cost, type TirionAgents } from "./tirion-agents.ts";
+
+/** Work stopped for a reason that is not the issue's fault. The checkpoint stays, so the same step runs again later. */
+export class HeldError extends Error {
+  override readonly name = "HeldError";
+  readonly kind: "trouble" | "stopped" | "cost_limit";
+
+  constructor(kind: HeldError["kind"], message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
 
 export interface Night {
   readonly config: TargetConfig;
@@ -28,6 +39,10 @@ export interface Night {
   readonly log: NightLog;
   /** Saves the queue; called after each change to it. */
   readonly save: () => void;
+  /** Stops the work when it fires. */
+  readonly signal?: AbortSignal | undefined;
+  /** Called before each agent starts. It throws when none may start. */
+  readonly beforeAgent?: () => void;
 }
 
 /** What each step hands to the next. Once `outcome` is set, the steps before `record` do nothing. */
@@ -63,12 +78,20 @@ export async function processNextIssue(night: Night): Promise<QueueItem | undefi
  * the failed step and those after it.
  */
 export async function runAttempt(night: Night): Promise<QueueItem | undefined> {
+  let held: HeldError | undefined;
   const tools = Object.entries(STEPS).map(([name, step]): ToolDefinition => ({
     name,
     description: `Night Shift ${name} step`,
     inputSchema: { type: "object" },
     // A step's input is the previous step's tool result, with its return value under `content`.
-    execute: async (input: JsonObject) => step(night, input["content"] as Progress),
+    execute: async (input: JsonObject) => {
+      try {
+        return await step(night, input["content"] as Progress);
+      } catch (error) {
+        if (error instanceof HeldError) held = error; // Omega passes on only the text of an error.
+        throw error;
+      }
+    },
   }));
   const { workflow } = defineWorkflow({ name: "night-shift-issue", steps: tools.map((tool) => toolStep(tool.name, tool)) });
   const runtime = new OmegaRuntime();
@@ -86,6 +109,7 @@ export async function runAttempt(night: Night): Promise<QueueItem | undefined> {
   const input = { input: {} };
   const run = checkpoint ? await runner.resume(workflow, input, { checkpoint }) : await runner.run(workflow, input);
   if (run.status !== "succeeded") {
+    if (held) throw held;
     const failed = run.steps.findLast((step) => step.status === "failed");
     throw new Error(`Workflow ${run.status} at ${failed?.nodeId ?? "unknown step"}: ${failed?.error ?? "no details"}`);
   }
@@ -109,11 +133,11 @@ function pick(night: Night): Progress {
 
 async function fix(night: Night, progress: Progress): Promise<Progress> {
   if (!progress.issueKey || progress.outcome) return progress;
-  const { repo, agents } = night;
+  const { repo } = night;
   const { issue, rejections, lastRejectionReason } = current(night, progress.issueKey);
   const attempt = rejections + 1;
-  const fail = (reason: string, costUsd: number | null = null): Progress => {
-    logStep(night, issue.key, "fix", { agent: "fixer", result: "error", costUsd, message: reason });
+  const fail = (reason: string, cost: Cost): Progress => {
+    logStep(night, issue.key, "fix", { agent: "fixer", result: "error", ...cost, message: reason });
     return { ...progress, outcome: "rejected", reason };
   };
 
@@ -124,13 +148,13 @@ async function fix(night: Night, progress: Progress): Promise<Progress> {
       return { ...progress, commit: existing };
     }
     const main = repo.mainTip();
-    const reply = await agents.run("fixer", worktree, fixerTask(issue, issuePath(issue), lastRejectionReason));
-    if (reply.error !== undefined) return fail(reply.error, reply.costUsd);
-    if (repo.mainTip() !== main) return fail("The target's main branch moved while the Fixer ran", reply.costUsd);
-    if (repo.head(worktree) !== base) return fail("The Fixer changed the branch history", reply.costUsd);
+    const reply = await askAgent(night, issue.key, "fix", worktree, fixerTask(issue, issuePath(issue), lastRejectionReason));
+    if (reply.error !== undefined) return fail(reply.error, reply.cost);
+    if (repo.mainTip() !== main) return fail("The target's main branch moved while the Fixer ran", reply.cost);
+    if (repo.head(worktree) !== base) return fail("The Fixer changed the branch history", reply.cost);
     const commit = repo.commitFix(worktree, issue, attempt);
-    if (!commit) return fail("The Fixer changed nothing", reply.costUsd);
-    logStep(night, issue.key, "fix", { agent: "fixer", result: "ok", costUsd: reply.costUsd, message: `Created fix commit ${commit}` });
+    if (!commit) return fail("The Fixer changed nothing", reply.cost);
+    logStep(night, issue.key, "fix", { agent: "fixer", result: "ok", ...reply.cost, message: `Created fix commit ${commit}` });
     return { ...progress, commit };
   } catch (error) {
     if (!(error instanceof NeedsHumanError)) throw error;
@@ -142,7 +166,7 @@ async function fix(night: Night, progress: Progress): Promise<Progress> {
 async function inspect(night: Night, progress: Progress): Promise<Progress> {
   const { issueKey, commit, outcome } = progress;
   if (!issueKey || !commit || outcome) return progress;
-  const { repo, agents } = night;
+  const { repo } = night;
   const { issue } = current(night, issueKey);
   const base = repo.parent(commit);
   const finish = (verdict: "passed" | "rejected", reason: string, entry: Partial<LogEvent> = {}): Progress => {
@@ -159,12 +183,12 @@ async function inspect(night: Night, progress: Progress): Promise<Progress> {
 
   const worktree = repo.openWorktree(issueKey);
   repo.reset(worktree, commit);
-  const failure = await runTests(night, worktree);
+  const failure = await runTests(night, issueKey, worktree);
   if (failure !== undefined) return finish("rejected", failure);
   repo.reset(worktree, commit); // Remove files the tests left, so the Inspector sees exactly the fix.
 
-  const reply = await agents.run("inspector", worktree, inspectorTask(issue, issuePath(issue), repo.diff(base, commit)));
-  const entry = { agent: "inspector", costUsd: reply.costUsd } as const;
+  const reply = await askAgent(night, issueKey, "inspect", worktree, inspectorTask(issue, issuePath(issue), repo.diff(base, commit)));
+  const entry = { agent: "inspector", ...reply.cost } as const;
   if (reply.text === undefined) return finish("rejected", reply.error ?? "The Inspector failed", { ...entry, result: "error" });
   if (repo.head(worktree) !== commit || !repo.isClean(worktree)) {
     return finish("rejected", "The Inspector changed files, so its verdict does not count", { ...entry, result: "error" });
@@ -193,11 +217,30 @@ function record(night: Night, progress: Progress): Progress {
   return progress;
 }
 
-/** Returns why the tests did not pass, or undefined when they did. */
-async function runTests({ config, children }: Night, worktree: string): Promise<string | undefined> {
-  const { exitCode, timedOut, stdout, stderr } = await children.track("test run", config.testCommand, (launch) =>
-    inWorktreeSandbox(worktree, (sandbox) => sandbox.run({ ...launch, timeoutMs: TEST_TIMEOUT_MS })),
+/** Runs the step's agent. An outage or a stop is logged and thrown, so it never counts against the issue. */
+async function askAgent(night: Night, issueKey: string, step: "fix" | "inspect", worktree: string, task: string): Promise<AgentReply> {
+  night.beforeAgent?.();
+  const agent = step === "fix" ? "fixer" : "inspector";
+  const reply = await night.agents.run(agent, issueKey, worktree, task);
+  if (reply.error === undefined) return reply;
+  const entry = { agent, ...reply.cost, message: reply.error } as const;
+  if (night.signal?.aborted) {
+    logStep(night, issueKey, step, { ...entry, result: "stopped" });
+    throw new HeldError("stopped", reply.error);
+  }
+  if (reply.outage !== undefined) {
+    logStep(night, issueKey, step, { ...entry, result: "trouble", reason: reply.outage });
+    throw new HeldError("trouble", `${reply.outage}: ${reply.error}`);
+  }
+  return reply;
+}
+
+/** Returns why the tests did not pass, or undefined when they did. `issueKey` is null for the combined branch. */
+export async function runTests({ config, children, signal }: Night, issueKey: string | null, worktree: string): Promise<string | undefined> {
+  const { exitCode, timedOut, stdout, stderr } = await children.track({ name: "test run", issueKey }, config.testCommand, (launch) =>
+    inWorktreeSandbox(worktree, (sandbox) => sandbox.run({ ...launch, timeoutMs: TEST_TIMEOUT_MS, ...(signal ? { signal } : {}) })),
   );
+  if (signal?.aborted && exitCode !== 0) throw new HeldError("stopped", "Stopped during a test run");
   if (exitCode === 0 && !timedOut) return undefined;
   const output = `${stdout}\n${stderr}`.trim().slice(-2000);
   return `Tests ${timedOut ? "timed out" : `failed with exit code ${exitCode}`}:\n${output}`;

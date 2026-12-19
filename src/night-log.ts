@@ -3,13 +3,25 @@ import { dirname } from "node:path";
 
 /** One event. Fields that do not apply are null, so every line has the same shape. */
 export interface LogEvent {
-  readonly event: "run_started" | "run_finished" | "run_interrupted" | "run_resumed" | "step";
+  readonly event:
+    | "run_started" | "run_finished" | "run_interrupted" | "run_resumed" | "step"
+    /** A whole night: waiting, proof of life, lost time, SonarQube checks and trouble. */
+    | "wait_started" | "wait_ended" | "alive" | "gap" | "check" | "failure" | "leftover" | "cost_limit" | "night_ended";
   readonly issueKey: string | null;
+  /** Set when an agent ran, or was cut off, so every such entry counts towards the cost. */
   readonly agent: "fixer" | "inspector" | null;
-  readonly step: "pick" | "fix" | "inspect" | "record" | null;
-  readonly result: "ok" | "error" | "passed" | "rejected" | "needs_human" | null;
-  /** Null means no cost was reported, which is not the same as 0. */
+  readonly step: "pick" | "fix" | "inspect" | "record" | "combine" | null;
+  readonly result: "ok" | "error" | "passed" | "rejected" | "needs_human" | "left_out" | "trouble" | "stopped" | null;
+  /** The exact cost. Null means it is not fully known, which is not the same as 0. */
   readonly costUsd: number | null;
+  /** The part of the cost that is known when `costUsd` is null. */
+  readonly costMinUsd?: number;
+  /** Why a wait started or ended, or what kind of trouble it was. */
+  readonly reason?: string;
+  /** On a gap: when the lost time began. It ended at `time`. */
+  readonly from?: string;
+  /** On a check: how many new issues were queued. */
+  readonly added?: number;
   /** On a step: which attempt at the issue it belongs to, from 1. */
   readonly attempt?: number;
   readonly message?: string;
@@ -33,21 +45,20 @@ export class NightLog {
   }
 
   write(event: Partial<LogEvent> & Pick<LogEvent, "event">): LogEntry {
-    const { costUsd = null } = event;
-    if (costUsd !== null && !(Number.isFinite(costUsd) && costUsd >= 0)) {
-      throw new RangeError(`costUsd must be a finite number of 0 or more, got ${costUsd}`);
+    const { event: name, issueKey = null, agent = null, step = null, result = null, costUsd = null, ...details } = event;
+    for (const cost of [costUsd ?? 0, details.costMinUsd ?? 0]) {
+      if (!(Number.isFinite(cost) && cost >= 0)) throw new RangeError(`A cost must be a finite number of 0 or more, got ${cost}`);
     }
     const entry: LogEntry = {
       time: this.#now().toISOString(),
       runId: this.#runId,
-      event: event.event,
-      issueKey: event.issueKey ?? null,
-      agent: event.agent ?? null,
-      step: event.step ?? null,
-      result: event.result ?? null,
+      event: name,
+      issueKey,
+      agent,
+      step,
+      result,
       costUsd,
-      ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
-      ...(event.message === undefined ? {} : { message: event.message }),
+      ...details,
     };
 
     mkdirSync(dirname(this.path), { recursive: true });
@@ -64,15 +75,16 @@ export class NightLog {
 
   /** Whether this run already logged a matching entry. */
   has(matches: (entry: LogEntry) => boolean): boolean {
-    return this.#entries().some(matches);
+    return this.entries().some(matches);
   }
 
   /** When this run last logged something. */
   lastTime(): string | undefined {
-    return this.#entries().at(-1)?.time;
+    return this.entries().at(-1)?.time;
   }
 
-  #entries(): LogEntry[] {
+  /** Everything this run logged so far. */
+  entries(): LogEntry[] {
     return readNightLog(this.path).entries.filter((entry) => entry.runId === this.#runId);
   }
 }
