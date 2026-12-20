@@ -1,6 +1,6 @@
 # Night Shift
 
-Night Shift fixes SonarQube Cloud issues in a Python repository overnight, one at a time, with one agent that writes the fix and another that tries to reject it. In the morning it leaves local branches and a report; it never pushes.
+Night Shift fixes SonarQube Cloud issues in a Python repository overnight, one at a time, with one agent that writes the fix and another that tries to reject it. In the morning it leaves local branches and a report, or, with the SonarQube gate switched on, pull requests that were merged only after SonarQube Cloud passed them.
 
 ## Two agents
 
@@ -10,7 +10,7 @@ Night Shift fixes SonarQube Cloud issues in a Python repository overnight, one a
 | Tirion mode | `build`, access `workspace` | `ask`, access `manual` |
 | May read files | Yes | Yes |
 | May change files | Yes, in its own git worktree | No. If a file changed anyway, its verdict does not count |
-| Shell, git, subagents | No | No |
+| Shell, git, GitHub, subagents | No | No |
 
 Everything else is plain code: the queue, the tests, the commits, the log, the report. Plain code also rejects a fix that touches a test, touches a file out of scope, or adds a comment such as `NOSONAR`. The Inspector is asked only after the tests pass.
 
@@ -27,6 +27,20 @@ flowchart LR
   R -->|passed| C[night/combined]
   C -->|clash: one rework| P
   C -->|rework failed| H
+```
+
+With the gate, a passed fix does not go to `night/combined`. It goes through a pull request:
+
+```mermaid
+flowchart LR
+  I[inspect: passed] --> U[push night/ branch, open pull request]
+  U --> G{SonarQube Cloud: quality gate and new issues}
+  G -->|failed once: findings| F[fix: Fixer]
+  G -->|failed twice| X[close pull request] --> H[a person]
+  G -->|passed| M[merge]
+  M --> N{SonarQube Cloud: issue closed on main?}
+  N -->|yes| D[fixed and confirmed]
+  N -->|no| H
 ```
 
 - Each fix is one commit on its own branch, `night/<issue key>`.
@@ -75,6 +89,23 @@ Then:
 4. Run `npm run fetch-issues` to see what is in scope. No agent runs.
 5. Run `npm run night -- --hours 7 --cost-limit 20`.
 
+### With the SonarQube gate
+
+Nothing merges until SonarQube Cloud passes it. You also need:
+
+- A public GitHub repository that Night Shift may write to. Use a practice copy, not your main project.
+- The `gh` CLI, signed in to an account that may push there. Check with `gh auth status`.
+- SonarQube Cloud connected to that repository, with automatic analysis on. `main` must have been analysed once.
+
+Then:
+
+1. Clone the repository into `targets/`. Its `origin` must be that repository. Your tests must be on `main`.
+2. Edit `night-shift.gate.config.json`. It is like the other config, with `"gate": { "repository": "owner/name" }` and without `baseBranch`.
+3. Run `npm run gate:check`. It only reads. It checks the sign-in, the origin, the repository and the last analysis, and prints what a night may do.
+4. Run `npm run night:gate`. Add `-- --hours 7 --cost-limit 20` to change the limits.
+
+It works on one issue at a time, and waits for SonarQube Cloud before and after each merge. The next fix starts from the new `main`. State, log and reports are in `gate/`. `npm run log:gate` and `npm run report:gate` read them.
+
 `state/` belongs to one target. For another target, pass another `--state-dir`.
 
 | Command | What it does |
@@ -82,8 +113,10 @@ Then:
 | `npm run night` | Runs a night, or continues one that was killed. Ctrl-C ends it early and still writes the report |
 | `npm run log` | Prints the log in aligned lines. `npm run log -- --follow` follows a running night |
 | `npm run report` | Builds the last night's report again from the log and the saved state, without a model |
+| `npm run gate:check` | Checks what a night with the gate needs. It changes nothing |
+| `npm run night:gate` | Runs a night with the gate, or continues one that was killed |
 | `npm run dry-run` | Handles one fake issue with a fake agent |
-| `npm test` | Runs all tests with a fake agent and a fake clock |
+| `npm test` | Runs all tests with a fake agent, a fake clock, a fake GitHub and a fake SonarQube Cloud. Needs git 2.38 or newer, for `git merge-tree --write-tree` in the fake GitHub. The kill tests make it slow: it can take more than half an hour |
 
 ## The first real night
 
@@ -108,7 +141,7 @@ The log lines and the report of that night are in [evidence/2026-12-20](evidence
 
 ## Safety limits
 
-- Night Shift has no push command. It commits only on branches under `night/`, in separate worktrees.
+- Without the gate, Night Shift pushes nothing. It commits only on branches under `night/`, in separate worktrees.
 - It stops an attempt if the target's `main` moved while the Fixer ran.
 - A rejected fix gets one retry, a clashing fix gets one rework. After that a person decides.
 - One agent run may take 15 minutes (`--timeout`).
@@ -118,9 +151,23 @@ The log lines and the report of that night are in [evidence/2026-12-20](evidence
 - After a restart, it stops only processes that it can prove it started. It reports the others.
 - It does not touch a `night/` branch that holds someone else's commits.
 
+With the gate, also:
+
+- It writes to one repository, the one named in the config. It refuses to start if the clone's `origin` is another one, or if the repository is not public.
+- It pushes only `night/<issue key>` branches. A retry replaces its own commit there, and only if the branch still holds that commit. It never pushes to `main` and deletes no branch.
+- It merges only a pull request that it opened. The merge request names the exact commit that SonarQube Cloud passed, so GitHub refuses it if the branch has moved.
+- A new issue stops the merge even if the quality gate passes.
+- A fix counts as fixed only after SonarQube Cloud has analysed `main` and closed the issue.
+- Plain code does all GitHub work through `git` and `gh`. Night Shift never reads, logs or stores a token.
+- Texts from SonarQube and the agents go to GitHub as JSON, and appear in a pull request only inside code blocks.
+- An outage or a late analysis costs no retry. The night waits and asks again.
+
 ## Known limits
 
 - The rework has been tested only with the fake agent. No real night has used it yet.
+- **The gate is not proven yet.** It has been tested only with a fake GitHub and a fake SonarQube Cloud. Their answers copy the form of real public ones. Only `npm run gate:check` has run against the real services. No real pull request has been opened or merged, and how long real analyses take is not known.
+- The tests run code that the Fixer wrote, as your user and with network access. That code is checked for scope and suppressions before the tests run, but not for intent. The agents cannot run `gh`, but such code could.
+- With the gate, one pull request that is never analysed holds up the rest of the night.
 - It changes only Python files, and only files that you list with a test.
 - The tests and the Inspector can both miss a mistake. Review the branch before you push it.
 - The cost is an estimate. The limit is checked before each agent starts, so the last run can go over it.
