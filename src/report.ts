@@ -4,7 +4,8 @@ import { writeFileAtomicSync } from "@future-agi/omega-core";
 import type { QueueItem } from "./issue-queue.ts";
 import { spending, timeline, UNPRICED_ALLOWANCE_USD, type Spending, type Timeline } from "./night-figures.ts";
 import { readNightLog, type LogEntry } from "./night-log.ts";
-import { issuePath } from "./sonar-issues.ts";
+import { issuePath, issueUrl } from "./sonar-issues.ts";
+import { pullUrl } from "./github.ts";
 import { clashes, type NightState } from "./state-file.ts";
 import { fixBranch } from "./target-repo.ts";
 
@@ -46,7 +47,7 @@ export function writeReport(dir: string, logPath: string, state: NightState, tar
 
 /** `log` may hold other runs too; fixes from earlier ones are named as such. */
 export function renderReport(log: readonly LogEntry[], state: NightState, target: string, unreadableLines = 0): string {
-  const { night, queue, combined } = state;
+  const { night, queue, combined, repository } = state;
   if (!night) throw new Error("There is no whole night to report on");
   const all = log.filter((entry) => entry.runId === night.runId);
   const ended = all.findIndex((entry) => entry.event === "night_ended");
@@ -55,12 +56,16 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
   const time = timeline(own);
   const cost = spending(own);
   const git = `git -C ${shellWord(target)}`;
+  /** The npm command for this mode. */
+  const npm = (command: string) => `\`npm run ${command}${repository ? ":gate" : ""}\``;
+  const pullLink = ({ pull }: QueueItem) => (repository && pull?.number !== undefined ? `[PR #${pull.number}](${pullUrl(repository, pull.number)})` : undefined);
 
   // The run that touched an issue last, apart from combining and reworks, is the one that decided it.
   const lastRun = (key: string) => log.findLast((entry) => entry.issueKey === key && entry.step !== "combine" && !entry.rework)?.runId;
   const earlier = (item: QueueItem) => lastRun(item.issue.key) !== undefined && lastRun(item.issue.key) !== night.runId;
   // An issue in rework is fixed too: its first fix passed.
-  const fixed = queue.filter((item) => item.status === "done" || item.rework);
+  const fixed = queue.filter((item) => (item.status === "done" || item.rework) && !item.alreadyClosed);
+  const alreadyClosed = queue.filter((item) => item.alreadyClosed && !earlier(item));
   const fixedTonight = fixed.filter((item) => !earlier(item));
   const forPerson = queue.filter((item) => item.status === "needs_human");
   const forPersonTonight = forPerson.filter((item) => !earlier(item)).length;
@@ -87,7 +92,8 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
   const result = total === 0 ? "No new issues to fix tonight." : `Fixed ${fixedTonight.length} of ${plural(total, "issue")} tonight; ${forPersonTonight} for a person, ${unfinished.length} not finished.`;
   const reworks = reworkedTonight.size === 0 ? "" : ` ${nowTogether} of ${plural(reworkedTonight.size, "clashing fix", "clashing fixes")} now in night/combined after a rework.`;
   const how = !ending ? "The night has not ended yet." : ending.result === "stopped" ? "A person stopped the night early." : "The night ran to its planned end.";
-  const waitingMs = [...time.waits.values()].reduce((sum, wait) => sum + wait.ms, 0);
+  const sonarMs = time.waits.get("sonarqube")?.ms ?? 0;
+  const waitingMs = [...time.waits.values()].reduce((sum, wait) => sum + wait.ms, 0) - sonarMs;
   const lostMs = time.gaps.reduce((sum, gap) => sum + gap.to - gap.from, 0);
   lines.push(
     `# Night Shift report, ${isoDate(time.end)}`,
@@ -97,7 +103,8 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
     `On duty from ${stamp(time.start)} to ${stamp(time.end)} (planned end ${stamp(Date.parse(night.plannedEnd))}), ${duration(time.end - time.start)}:`,
     "",
     `- Working: ${duration(time.workingMs)}`,
-    `- Waiting: ${duration(waitingMs)}. Waiting is not work, and no overtime is claimed for it.`,
+    ...(repository ? [`- Waiting for SonarQube to analyse a fix: ${duration(sonarMs)}`] : []),
+    `- Waiting${repository ? " for anything else" : ""}: ${duration(waitingMs)}. Waiting is not work, and no overtime is claimed for it.`,
     `- Not running at all: ${duration(lostMs)}`,
     `- Longest unbroken stretch: ${duration(time.longestMs)}`,
     "",
@@ -116,6 +123,10 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
     ]),
     ...forPerson.map((item) => {
       const commit = fixCommit(log, item);
+      const pr = pullLink(item);
+      const { pull } = item;
+      if (pr && pull?.merge) return `${link(item)} is merged with ${pr}, but SonarQube ${pull.result === "still_open" ? "still shows it open on main" : "did not confirm it"}. Fix the rest by hand, or accept it on SonarQube Cloud.`;
+      if (pr) return `Fix ${link(item)} by hand, or accept it on SonarQube Cloud. The last try is in ${pr}, which is ${pull?.closed === "closed" ? "closed and not merged" : "not merged and was left as it is: look at it, then close or merge it yourself"}.`;
       return `Fix ${link(item)} by hand, or accept it on SonarQube Cloud.${commit ? ` The rejected try: \`${git} show ${commit}\`` : ""}`;
     }),
     ...stuck.map(({ item, reason }) =>
@@ -125,6 +136,8 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
       `${plural(waiting.length, "fix is", "fixes are")} good alone but ${waiting.length === 1 ? "clashes" : "clash"} with a neighbour: ${waiting.map(({ item }) => link(item)).join(", ")}. ` +
         "The next night gives each one rework: `npm run night`",
     ]),
+    ...unfinished.filter((item) => item.pull?.number !== undefined && !item.pull.result).map((item) =>
+      `Nothing to do yet for ${link(item)}: ${pullLink(item)} ${item.pull?.merge ? "is merged, and SonarQube has not analysed main since" : "waits for SonarQube"}. The next night goes on with it: ${npm("night")}`),
     ...leftovers.map(({ message = "" }) => `${safe(message)} Night Shift does not evict strangers.`),
     ...(signIn ? ["Check the Claude sign-in, which failed during the night: `tirion auth status`"] : []),
   ];
@@ -137,14 +150,19 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
       : [`- ${retried.length} of ${plural(fixedTonight.length, "fix", "fixes")} needed a second try. ${firstTries(own, retried)}`]),
     ...reworkLine(reworkedTonight, queue),
     ...(together === 0 ? [] : [`- Together in the local branch \`night/combined\`, tests passing: ${plural(together, "fix", "fixes")}.`]),
-    "- \"Fixed\" means the target's tests pass and the Inspector agreed. SonarQube has **not** re-analysed these fixes, because nothing was pushed.",
+    repository
+      ? "- \"Fixed\" means that the tests passed, the Inspector agreed, the pull request passed SonarQube's quality gate, and SonarQube then closed the issue on main."
+      : "- \"Fixed\" means the target's tests pass and the Inspector agreed. SonarQube has **not** re-analysed these fixes, because nothing was pushed.",
     ...[...Map.groupBy(fixed, (item) => item.issue.rule)].flatMap(([rule, items]) => [
       "",
       `**${RULES[rule] ?? safe(items[0]!.issue.message)}** (${safe(rule)}, ${items.length})`,
       "",
       ...items.map((item) => {
         const { result } = item.rework ?? {};
+        const pr = pullLink(item);
         const notes = [
+          ...(pr ? [pr] : []),
+          ...(item.pull?.result === "confirmed" ? ["confirmed by SonarQube"] : []),
           ...(earlier(item) ? ["earlier run"] : item.rejections > 0 ? ["second try"] : []),
           ...(result === "passed" ? ["reworked"] : result === "covered" ? ["a neighbour's fix covers it"] : []),
           ...(leftOut.some((fix) => fix.item === item) ? ["not combined"] : []),
@@ -153,6 +171,21 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
       }),
     ]),
   ]);
+
+  if (repository) {
+    const steps = own.filter((entry) => entry.event === "step");
+    const count = (step: string, result: string) => steps.filter((entry) => entry.step === step && entry.result === result).length;
+    const caught = steps.filter((entry) => entry.step === "gate" && entry.result === "rejected");
+    section("SonarQube's quality gate", [
+      `- Passed: ${count("gate", "passed")}. Merged: ${count("merge", "ok")}. Confirmed closed on main: ${count("confirm", "confirmed")}. Still open after the merge: ${count("confirm", "still_open")}.`,
+      `- Stopped by the gate, after the tests and the Inspector had passed: ${caught.length}.`,
+      ...caught.flatMap(({ issueKey, attempt = 1, message = "" }) => {
+        const item = queue.find(({ issue }) => issue.key === issueKey);
+        return item ? [`  - ${link(item)}, try ${attempt}: ${brief(message)}`] : [];
+      }),
+      ...alreadyClosed.map((item) => `- ${link(item)} was closed on SonarQube before its turn, so nothing was done. It does not count as fixed.`),
+    ]);
+  }
 
   const why = own.some((entry) => entry.event === "cost_limit") ? "the cost limit came first"
     : ending?.result === "stopped" ? "the night was stopped first"
@@ -183,7 +216,7 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
     ...(time.gaps.length === 0 ? ["- No interruptions."] : []),
     ...[...time.waits].map(([reason, { count, ms }]) => `- Waited ${duration(ms)} in ${plural(count, "stretch", "stretches")}: ${WAITS[reason] ?? safe(reason)}.`),
     ...[...troubles].map(([reason, group]) => `- ${safe(reason)}: ${plural(group.length, "time")}, first ${stamp(Date.parse(group[0]!.time))}, last ${stamp(Date.parse(group.at(-1)!.time))}. No issue lost a retry over it.`),
-    ...(failed === 0 ? [] : [`- Unexpected failures: ${failed}. See them with \`npm run log\`.`]),
+    ...(failed === 0 ? [] : [`- Unexpected failures: ${failed}. See them with ${npm("log")}.`]),
     `- SonarQube checks: ${checks.length}, of which ${badChecks} failed. ${plural(added, "issue")} queued.`,
     ...(unreadableLines === 0 ? [] : [`- Unreadable log lines: ${unreadableLines}, probably cut off by a kill.`]),
   ]);
@@ -205,7 +238,7 @@ export function renderReport(log: readonly LogEntry[], state: NightState, target
     return `- **${safe(place(item))}** (${key}): ${safe(reason ?? item.lastRejectionReason ?? "Not in the log", MAX_FULL_TEXT)}`;
   });
   if (reasons.length > 0) lines.push("<details>", "<summary>The full reason for every verdict</summary>", "", ...reasons, "", "</details>", "");
-  lines.push(`Run ${night.runId}. Built from the log and the saved state, without a model. Rebuild it with \`npm run report\`.`, "");
+  lines.push(`Run ${night.runId}. Built from the log and the saved state, without a model. Rebuild it with ${npm("report")}.`, "");
   return lines.join("\n");
 }
 
@@ -221,6 +254,19 @@ function momentOfTheNight(own: readonly LogEntry[], queue: readonly QueueItem[],
   };
   const tryName = ({ attempt = 1, rework }: LogEntry) => (rework ? "rework" : attempt === 1 ? "first try" : "second try");
 
+  // With a gate, what SonarQube did comes first: it had the last word.
+  const stillOpen = find("confirm", ({ result }) => result === "still_open");
+  if (stillOpen) {
+    const text = `The fix for ${link(stillOpen.item)} passed the tests, the Inspector and the quality gate, and was merged. Then SonarQube analysed main and still listed the issue. It is not counted as fixed.`;
+    return { text, key: stillOpen.item.issue.key };
+  }
+  const stoppedByGate = find("gate", ({ result }) => result === "rejected");
+  if (stoppedByGate) {
+    const { entry, item } = stoppedByGate;
+    const after = item.status === "done" ? "The second try got it right." : item.status === "needs_human" ? "It is on your desk now." : "";
+    const text = `At ${clockTime(Date.parse(entry.time))} SonarQube stopped the Fixer's ${tryName(entry)} at ${link(item)}, which had passed every test and the Inspector. ${brief(entry.message ?? "", 450)}. ${after}`;
+    return { text: text.trim(), key: item.issue.key };
+  }
   // 1. The Inspector rejected a fix. It is only asked after the tests passed, so the fix looked right.
   const caught = find("inspect", ({ agent, result }) => agent === "inspector" && result === "rejected");
   if (caught) {
@@ -245,6 +291,8 @@ function momentOfTheNight(own: readonly LogEntry[], queue: readonly QueueItem[],
       : "The Fixer redid it on top of the others, and it passed again.";
     return { text: `The fix for ${link(rework.item)} was good but clashed with its neighbours. ${how}` };
   }
+  const confirmed = find("confirm", ({ result }) => result === "confirmed");
+  if (confirmed) return { text: `At ${clockTime(Date.parse(confirmed.entry.time))} SonarQube closed ${link(confirmed.item)} on main: the first fix of the night that it confirmed itself.` };
   // 4. Plain checks stopped a fix before the Inspector saw it.
   const stopped = find("inspect", ({ agent, result }) => agent === null && result === "rejected");
   if (stopped) return { text: `The Fixer's ${tryName(stopped.entry)} at ${link(stopped.item)} never reached the Inspector: ${brief(stopped.entry.message ?? "")}` };
@@ -261,9 +309,11 @@ function firstTries(own: readonly LogEntry[], retried: readonly QueueItem[]): st
   const causes = retried.map(({ issue }) => {
     const entry = own.find(
       ({ issueKey, rework, step, result }) =>
-        issueKey === issue.key && !rework && ((step === "fix" && result === "error") || (step === "inspect" && (result === "rejected" || result === "error"))),
+        issueKey === issue.key && !rework && ((step === "fix" && result === "error") || ((step === "gate" || step === "merge") && result === "rejected") || (step === "inspect" && (result === "rejected" || result === "error"))),
     );
     if (!entry) return "it failed in an earlier run";
+    if (entry.step === "gate") return "SonarQube's quality gate said no";
+    if (entry.step === "merge") return "it conflicted with main";
     if (entry.step === "fix") return entry.message === "The Fixer changed nothing" ? "the Fixer changed nothing" : "the Fixer did not finish its work";
     if (entry.agent === null) return "the tests or the check of the change failed";
     return entry.result === "error" ? "the Inspector gave no usable verdict" : "the Inspector said no";
@@ -279,6 +329,7 @@ function reworkLine(tonight: ReadonlySet<string | null>, queue: readonly QueueIt
 
 const WAITS: Readonly<Record<string, string>> = {
   watch: "nothing to do, watching SonarQube for new issues",
+  sonarqube: "SonarQube was analysing a pull request or main",
   trouble: "pausing after trouble, before another try",
   "cost limit": "the cost limit was reached",
 };
@@ -305,9 +356,7 @@ function place({ issue }: QueueItem): string {
 
 /** File and line, linked to the issue on SonarQube Cloud. */
 function link(item: QueueItem): string {
-  const { key, component } = item.issue;
-  const project = component.slice(0, component.lastIndexOf(":"));
-  return `[${safe(place(item))}](https://sonarcloud.io/project/issues?id=${encodeURIComponent(project)}&open=${encodeURIComponent(key)})`;
+  return `[${safe(place(item))}](${issueUrl(item.issue)})`;
 }
 
 /** The first sentences that fit. Program output has line breaks and keeps its end instead. */

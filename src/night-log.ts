@@ -10,8 +10,10 @@ export interface LogEvent {
   readonly issueKey: string | null;
   /** Set when an agent ran, or was cut off, so every such entry counts towards the cost. */
   readonly agent: "fixer" | "inspector" | null;
-  readonly step: "pick" | "fix" | "inspect" | "record" | "combine" | null;
-  readonly result: "ok" | "error" | "passed" | "rejected" | "needs_human" | "left_out" | "trouble" | "stopped" | null;
+  readonly step: "pick" | "fix" | "inspect" | "record" | "combine"
+    /** With a gate: the pull request, what SonarQube Cloud says about it and about main after the merge. */
+    | "push" | "pull_request" | "gate" | "merge" | "confirm" | "close" | null;
+  readonly result: "ok" | "error" | "passed" | "rejected" | "needs_human" | "left_out" | "trouble" | "stopped" | "confirmed" | "still_open" | null;
   /** The exact cost. Null means it is not fully known, which is not the same as 0. */
   readonly costUsd: number | null;
   /** The part of the cost that is known when `costUsd` is null. */

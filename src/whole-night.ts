@@ -1,5 +1,7 @@
-import { HeldError, runAttempt, runTests } from "./issue-workflow.ts";
+import { closeFailed, inGate, toClose, type Gate } from "./gate.ts";
+import { runAttempt, runTests } from "./issue-workflow.ts";
 import type { Issue } from "./issue-queue.ts";
+import { HeldError, OutageError, withOutside } from "./night.ts";
 import { spending } from "./night-figures.ts";
 import type { LogEvent } from "./night-log.ts";
 import { writeReport } from "./report.ts";
@@ -22,6 +24,17 @@ const MINUTE_MS = 60_000;
 const MAX_PAUSE_MINUTES = 30;
 /** Unexpected failures of one issue before it goes to a person. */
 const MAX_FAILURES = 3;
+/** How often SonarQube Cloud is asked for an analysis that is not late yet. */
+const ANALYSIS_POLL_MS = MINUTE_MS;
+
+/** What kept an issue from being finished for now. */
+interface Hold {
+  readonly message: string;
+  /** What the night waits for. */
+  readonly reason: "trouble" | "sonarqube";
+  /** A normal wait: no growing pauses, and the night does not end in the middle of it. */
+  readonly inTime: boolean;
+}
 
 type PlannedShift = Shift & { plan: NightPlan };
 
@@ -57,36 +70,40 @@ async function work(shift: PlannedShift, fetchIssues: (project: string) => Promi
   });
   let pauses = 0;
   let retryAt = 0;
-  let trouble = "";
+  let hold: Hold | undefined;
   let failedChecks = 0;
 
   while (!signal?.aborted) {
-    if (await combineNext(working)) continue;
-    requestReworks(working);
+    if (!shift.gate) {
+      if (await combineNext(working)) continue;
+      requestReworks(working);
+    }
     const now = clock.now();
     if (now < end && now >= Date.parse(shift.plan.nextCheck)) {
       failedChecks = (await check(working, fetchIssues, failedChecks)) ? 0 : failedChecks + 1;
       continue;
     }
 
-    const hasWork = queue.items().some(({ status }) => status === "pending" || status === "in_progress");
     const limited = overLimit();
+    // A pull request that is under way needs no agent, so the cost limit does not stop it.
+    const needsNoAgent = shift.gate !== undefined && (inGate(queue.active()) || queue.items().some(toClose));
+    const hasWork = needsNoAgent || queue.items().some(({ status }) => status === "pending" || status === "in_progress");
+    const able = hasWork && (!limited || needsNoAgent);
     if (limited && !log.has((entry) => entry.event === "cost_limit")) {
       log.write({ event: "cost_limit", message: `Counted $${spending(log.entries()).countedUsd.toFixed(2)} of $${costLimitUsd}. No more agents tonight` });
     }
-    if (hasWork && !limited && now >= retryAt) {
-      const problem = await attempt(working);
-      pauses = problem === undefined ? 0 : pauses + 1;
-      trouble = problem ?? "";
-      if (problem !== undefined) retryAt = clock.now() + pauseMs(pauses);
+    if (able && now >= retryAt) {
+      hold = await attempt(working);
+      pauses = hold === undefined || hold.inTime ? 0 : pauses + 1;
+      if (hold) retryAt = clock.now() + (hold.inTime ? ANALYSIS_POLL_MS : pauseMs(pauses));
       continue;
     }
 
-    if (now >= end) return;
-    const troubled = hasWork && !limited;
-    const until = Math.min(end, Date.parse(shift.plan.nextCheck), troubled ? retryAt : Infinity);
+    const finishing = able && hold?.inTime === true;
+    if (now >= end && !finishing) return;
+    const until = now >= end ? retryAt : Math.min(finishing ? Infinity : end, Date.parse(shift.plan.nextCheck), able ? retryAt : Infinity);
     const [reason, why] =
-      troubled ? ["trouble", `Waiting before the next try: ${trouble}`]
+      able ? [hold?.reason ?? "trouble", hold?.inTime ? hold.message : `Waiting before the next try: ${hold?.message ?? ""}`]
       : hasWork ? ["cost limit", "The cost limit is reached, so the remaining issues have to wait"]
       : ["watch", "No issues left. Watching for new ones"];
     log.write({ event: "wait_started", reason, message: `${why}. Until ${new Date(until).toISOString()}` });
@@ -96,8 +113,18 @@ async function work(shift: PlannedShift, fetchIssues: (project: string) => Promi
 }
 
 /** Tries the next issue once. Returns what kept it from being tried properly, or undefined. */
-async function attempt(shift: PlannedShift): Promise<string | undefined> {
-  const { queue, log, checkpoint, signal, save } = shift;
+async function attempt(shift: PlannedShift): Promise<Hold | undefined> {
+  const { queue, log, checkpoint, signal, save, gate } = shift;
+  const trouble = (message: string): Hold => ({ message, reason: "trouble", inTime: false });
+  try {
+    gate?.verify(); // It was not possible at the start if GitHub was out of reach. A refusal ends the night.
+  } catch (error) {
+    if (!(error instanceof OutageError)) throw error;
+    if (await stopping(signal)) return undefined;
+    log.write({ event: "step", step: "pick", result: "trouble", reason: error.service, message: error.message });
+    return trouble(error.message);
+  }
+  if (gate && queue.items().some(toClose)) return closeNext(shift, gate);
   const handOverAfterFailures = (message: string): boolean => {
     const key = queue.active()?.issue.key;
     if (key === undefined || failures(shift, key, null) < MAX_FAILURES) return false;
@@ -114,13 +141,37 @@ async function attempt(shift: PlannedShift): Promise<string | undefined> {
     return undefined;
   } catch (error) {
     if (await stopping(signal)) return undefined;
-    if (error instanceof HeldError) return error.kind === "trouble" ? error.message : undefined;
+    if (error instanceof HeldError) {
+      if (error.kind === "trouble") return trouble(error.message);
+      if (error.kind === "analysis" || error.kind === "late") return { message: error.message, reason: "sonarqube", inTime: error.kind === "analysis" };
+      // The loop goes on to wait for the limit, unless it believes that no agent is needed.
+      return error.kind === "cost_limit" && inGate(queue.active()) ? trouble(error.message) : undefined;
+    }
     const message = describeError(error);
     const active = queue.active();
     log.write({ event: "failure", issueKey: active?.issue.key ?? null, result: "error", message, ...(active?.rework ? { rework: true } : {}) });
     handOverAfterFailures(`Failed unexpectedly ${MAX_FAILURES} times. Last: ${message}`);
-    return active ? undefined : message; // With no issue to blame, pause instead.
+    return active ? undefined : trouble(message); // With no issue to blame, pause instead.
   }
+}
+
+/** Closes the next pull request whose fix failed for good. After repeated failures it stays open, and the report says so. */
+async function closeNext(shift: PlannedShift, gate: Gate): Promise<Hold | undefined> {
+  const { queue, log, signal, save } = shift;
+  const item = queue.items().find(toClose)!;
+  const { key } = item.issue;
+  try {
+    await withOutside(shift, key, "close", async () => closeFailed(shift, gate, item));
+  } catch (error) {
+    if (await stopping(signal)) return undefined;
+    if (error instanceof HeldError) return error.kind === "trouble" ? { message: error.message, reason: "trouble", inTime: false } : undefined;
+    log.write({ event: "failure", issueKey: key, step: "close", result: "error", message: describeError(error) });
+    if (failures(shift, key, "close") >= MAX_FAILURES) {
+      queue.setPull(key, { ...item.pull!, closed: "gave_up" });
+      save();
+    }
+  }
+  return undefined;
 }
 
 /** Reads SonarQube and queues issues never seen before. Returns false when it could not be read. */
@@ -222,7 +273,7 @@ async function combineNext(shift: PlannedShift): Promise<boolean> {
 }
 
 /** Counted separately for a rework, so it does not inherit the failures of the first fix. */
-function failures({ log, queue }: Shift, key: string, step: "combine" | null): number {
+function failures({ log, queue }: Shift, key: string, step: "combine" | "close" | null): number {
   const rework = queue.get(key)?.rework !== undefined;
   return log.entries().filter((entry) => entry.event === "failure" && entry.issueKey === key && entry.step === step && (entry.rework === true) === rework).length;
 }

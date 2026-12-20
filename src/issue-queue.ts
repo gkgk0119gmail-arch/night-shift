@@ -18,6 +18,29 @@ export interface Rework {
   readonly result?: "passed" | "covered" | "failed";
 }
 
+/** A fix on its way through a pull request and SonarQube Cloud's quality gate. Used only with a gate. */
+export interface Pull {
+  /** Every commit Night Shift pushed for the issue, or was about to. The last one counts. */
+  readonly commits: readonly string[];
+  /** Why the Inspector passed the last one. */
+  readonly inspector: string;
+  /** What comes next for the last commit. */
+  readonly stage: "pushing" | "analysis" | "merging" | "confirming";
+  /** When the stage began, for judging whether an analysis is late. */
+  readonly since: string;
+  readonly number?: number | undefined;
+  readonly gatePassed?: true | undefined;
+  /** The merge commit on main. */
+  readonly merge?: string | undefined;
+  /** The analysis of main still listed the issue when it was first read. */
+  readonly seenOpen?: true | undefined;
+  /** How it ended for the last commit. Only `confirmed` means fixed. */
+  readonly result?: "confirmed" | "failed" | "still_open" | "handed_over" | undefined;
+  readonly finding?: string | undefined;
+  /** What became of the pull request after the last failure. */
+  readonly closed?: "closed" | "gave_up" | undefined;
+}
+
 export interface QueueItem {
   readonly issue: Issue;
   readonly status: IssueStatus;
@@ -29,6 +52,9 @@ export interface QueueItem {
    * good whatever happens: a finished rework always leaves the issue `done`.
    */
   readonly rework?: Rework;
+  readonly pull?: Pull;
+  /** SonarQube no longer listed the issue as open when its turn came, so no agent worked on it. */
+  readonly alreadyClosed?: true;
 }
 
 /** A rejected issue is retried once; the next rejection hands it to a person. */
@@ -120,6 +146,20 @@ export class IssueQueue {
     return this.#update({ ...unfinished, lastRejectionReason: reason, status: "needs_human" });
   }
 
+  setPull(key: string, pull: Pull): void {
+    this.#update({ ...this.#known(key), pull });
+  }
+
+  markAlreadyClosed(key: string): void {
+    this.#update({ ...this.#inProgress(key), alreadyClosed: true });
+  }
+
+  /** Earlier merges move lines. */
+  moveLine(key: string, line: number): void {
+    const item = this.#known(key);
+    this.#update({ ...item, issue: { ...item.issue, line } });
+  }
+
   /** The issue in progress, if there is one. */
   active(): QueueItem | undefined {
     return this.items().find((item) => item.status === "in_progress");
@@ -139,9 +179,14 @@ export class IssueQueue {
     return this.#update({ ...item, status: "done", rework: { reason, result: "failed" } });
   }
 
-  #inProgress(key: string): QueueItem {
+  #known(key: string): QueueItem {
     const item = this.#items.get(key);
     if (!item) throw new Error(`Unknown issue: ${key}`);
+    return item;
+  }
+
+  #inProgress(key: string): QueueItem {
+    const item = this.#known(key);
     if (item.status !== "in_progress") throw new Error(`Issue ${key} is ${item.status}, not in_progress`);
     return item;
   }

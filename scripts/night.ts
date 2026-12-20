@@ -16,6 +16,8 @@ try {
       log: { type: "string", default: "logs/night.jsonl" },
       reports: { type: "string", default: "reports" },
       tirion: { type: "string", default: "tirion" },
+      /** Used only when the config has a gate. */
+      gh: { type: "string", default: "gh" },
       /** Seconds one agent may take. */
       timeout: { type: "string", default: "900" },
     },
@@ -28,6 +30,7 @@ try {
   const options = {
     ...{ configPath: values.config, stateDir: values["state-dir"], logPath: values.log, reportsDir: values.reports },
     ...{ hours: positive("hours"), checkMinutes: positive("check-minutes"), costLimitUsd: positive("cost-limit") },
+    gh: values.gh,
     agents: { command: values.tirion, timeoutSeconds: Math.ceil(positive("timeout")) },
   };
 

@@ -7,45 +7,17 @@ import {
   type JsonObject,
   type ToolDefinition,
 } from "@future-agi/omega-core";
-import type { CheckpointFile } from "./checkpoint-file.ts";
-import type { ChildProcesses } from "./child-processes.ts";
-import type { IssueQueue, QueueItem } from "./issue-queue.ts";
-import type { LogEvent, NightLog } from "./night-log.ts";
+import { passGate } from "./gate.ts";
+import type { QueueItem } from "./issue-queue.ts";
+import { attemptOf, current, HeldError, logStep, withOutside, type Night } from "./night.ts";
+import type { LogEvent } from "./night-log.ts";
 import { scopeProblem } from "./scope.ts";
 import { issuePath } from "./sonar-issues.ts";
 import { addedSuppressions } from "./suppression.ts";
-import type { TargetConfig } from "./target-config.ts";
-import { NeedsHumanError, type TargetRepo } from "./target-repo.ts";
-import { coveredTask, fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type AgentReply, type Cost, type TirionAgents } from "./tirion-agents.ts";
+import { NeedsHumanError } from "./target-repo.ts";
+import { coveredTask, fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type AgentReply, type Cost } from "./tirion-agents.ts";
 
-/** Work stopped for a reason that is not the issue's fault. The checkpoint stays, so the same step runs again later. */
-export class HeldError extends Error {
-  override readonly name = "HeldError";
-  readonly kind: "trouble" | "stopped" | "cost_limit";
-
-  constructor(kind: HeldError["kind"], message: string) {
-    super(message);
-    this.kind = kind;
-  }
-}
-
-export interface Night {
-  readonly config: TargetConfig;
-  readonly repo: TargetRepo;
-  readonly agents: TirionAgents;
-  readonly children: ChildProcesses;
-  readonly checkpoint: CheckpointFile;
-  readonly queue: IssueQueue;
-  readonly log: NightLog;
-  /** Saves the queue; called after each change to it. */
-  readonly save: () => void;
-  /** Stops the work when it fires. */
-  readonly signal?: AbortSignal | undefined;
-  /** Called before each agent starts. It throws when none may start. */
-  readonly beforeAgent?: () => void;
-  /** The tip of night/combined, where a rework starts. Without it a rework starts from the base branch. */
-  readonly combinedTip?: () => string;
-}
+export { HeldError, type Night } from "./night.ts";
 
 /** What each step hands to the next. Once `outcome` is set, the steps before `record` do nothing. */
 type Progress = {
@@ -59,7 +31,8 @@ type Progress = {
 
 const TEST_TIMEOUT_MS = 10 * 60_000;
 
-const STEPS = { pick, fix, inspect, record };
+/** `gate` runs only when the night has one. */
+const STEPS = { pick, fix, inspect, gate, record };
 
 /** The step a checkpoint continues with, or null when its attempt is already recorded. */
 export function nextStep({ phase, scheduledNodeIds, completedNodeIds, nextNodeIds }: AgentWorkflowCheckpoint): keyof typeof STEPS | null {
@@ -77,13 +50,13 @@ export async function processNextIssue(night: Night): Promise<QueueItem | undefi
 }
 
 /**
- * Runs pick, fix, inspect and record once, one step per superstep, or finishes the attempt a checkpoint
+ * Runs pick, fix, inspect, gate if there is one, and record once, one step per superstep, or finishes the attempt a checkpoint
  * was saved for. An unexpected failure throws and keeps the checkpoint, so the next call repeats only
  * the failed step and those after it.
  */
 export async function runAttempt(night: Night): Promise<QueueItem | undefined> {
   let held: HeldError | undefined;
-  const tools = Object.entries(STEPS).map(([name, step]): ToolDefinition => ({
+  const tools = Object.entries(STEPS).filter(([name]) => name !== "gate" || night.gate).map(([name, step]): ToolDefinition => ({
     name,
     description: `Night Shift ${name} step`,
     inputSchema: { type: "object" },
@@ -125,10 +98,26 @@ export async function runAttempt(night: Night): Promise<QueueItem | undefined> {
   return recorded?.issueKey ? night.queue.get(recorded.issueKey) : undefined;
 }
 
-function pick(night: Night): Progress {
+async function pick(night: Night): Promise<Progress> {
+  if (night.gate) await withOutside(night, null, "pick", async () => night.repo.fetchMain()); // Every fix starts from the newest main.
   const item = night.queue.pick();
   if (!item) return { issueKey: null, commit: null, outcome: null, reason: null };
   night.save();
+  const { gate } = night;
+  // One whose pull request is under way is not asked about: SonarQube's answer on main comes after the merge.
+  if (gate && (item.pull === undefined || item.pull.result !== undefined)) {
+    const { key } = item.issue;
+    const { state, label, line } = await withOutside(night, key, "pick", () => gate.sonar.issue(key));
+    if (state !== "open") {
+      const reason = `Nothing to do: SonarQube Cloud shows the issue as "${label}"`;
+      night.queue.markAlreadyClosed(key);
+      night.save();
+      logStep(night, key, "pick", { result: "ok", message: reason });
+      return { issueKey: key, commit: null, outcome: "passed", reason };
+    }
+    if (line !== undefined) night.queue.moveLine(key, line);
+    night.save();
+  }
   const path = issuePath(item.issue);
   const problem = scopeProblem(night.config, path, (file) => [night.repo.read(file)]);
   const message = problem ?? (item.rework && `Rework on top of night/combined. Why: ${item.rework.reason}`);
@@ -181,7 +170,9 @@ async function inspect(night: Night, progress: Progress): Promise<Progress> {
   const { issueKey, commit, outcome, covered = false } = progress;
   if (!issueKey || !commit || outcome) return progress;
   const { repo } = night;
-  const { issue, rework } = current(night, issueKey);
+  const { issue, rework, pull } = current(night, issueKey);
+  // A pull request from an earlier night goes on where it was. The same commit needs no second look.
+  if (night.gate && pull?.commits.at(-1) === commit) return { ...progress, outcome: "passed", reason: pull.inspector };
   const base = covered ? commit : repo.parent(commit);
   const finish = (verdict: "passed" | "rejected", reason: string, entry: Partial<LogEvent> = {}): Progress => {
     logStep(night, issueKey, "inspect", { result: verdict, message: reason, ...entry });
@@ -211,6 +202,13 @@ async function inspect(night: Night, progress: Progress): Promise<Progress> {
   const verdict = parseVerdict(reply.text);
   if (!verdict) return finish("rejected", "The Inspector gave no valid verdict", { ...entry, result: "error" });
   return finish(verdict.verdict, verdict.reason, entry);
+}
+
+async function gate(night: Night, progress: Progress): Promise<Progress> {
+  const { issueKey, commit, outcome, reason } = progress;
+  if (!night.gate || !issueKey || !commit || outcome !== "passed") return progress;
+  const { gate } = night;
+  return { ...progress, ...(await withOutside(night, issueKey, "gate", () => passGate(night, gate, issueKey, commit, reason ?? "No reason given"))) };
 }
 
 function record(night: Night, progress: Progress): Progress {
@@ -260,20 +258,4 @@ export async function runTests({ config, children, signal }: Night, issueKey: st
   if (exitCode === 0 && !timedOut) return undefined;
   const output = `${stdout}\n${stderr}`.trim().slice(-2000);
   return `Tests ${timedOut ? "timed out" : `failed with exit code ${exitCode}`}:\n${output}`;
-}
-
-function current(night: Night, key: string): QueueItem {
-  const item = night.queue.get(key);
-  if (!item) throw new Error(`Issue ${key} is not in the queue`);
-  return item;
-}
-
-/** Which attempt an issue is on, from 1. A rework comes after the attempt that passed. */
-function attemptOf({ rejections, rework }: QueueItem): number {
-  return rejections + (rework ? 2 : 1);
-}
-
-function logStep(night: Night, issueKey: string, step: NonNullable<LogEvent["step"]>, entry: Partial<LogEvent>): void {
-  const item = current(night, issueKey);
-  night.log.write({ attempt: attemptOf(item), ...(item.rework ? { rework: true } : {}), ...entry, event: "step", issueKey, step });
 }

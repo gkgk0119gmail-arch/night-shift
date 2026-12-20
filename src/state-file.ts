@@ -46,6 +46,8 @@ export interface NightState {
   readonly queue: readonly QueueItem[];
   readonly night?: NightPlan;
   readonly combined?: Combined;
+  /** The GitHub repository whose pull requests this state is about. Missing without a gate. */
+  readonly repository?: string;
 }
 
 /** The state file exists but cannot be used. The file is left untouched for a person to look at. */
@@ -109,6 +111,7 @@ function findProblem(value: unknown): string | undefined {
   if (!Array.isArray(value["queue"])) return "queue is not an array";
   const index = value["queue"].findIndex((item: unknown) => !isQueueItem(item));
   if (index !== -1) return `queue[${index}] is malformed`;
+  if (value["repository"] !== undefined && typeof value["repository"] !== "string") return "repository is malformed";
   if (value["night"] !== undefined && !isPlan(value["night"])) return "night is malformed";
   return value["combined"] === undefined || isCombined(value["combined"]) ? undefined : "combined is malformed";
 }
@@ -129,7 +132,7 @@ function isCombined(value: unknown): boolean {
 
 function isQueueItem(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { issue, status, rejections, lastRejectionReason, rework } = value;
+  const { issue, status, rejections, lastRejectionReason, rework, pull } = value;
   return (
     isRecord(issue) &&
     ISSUE_TEXT_FIELDS.every((field) => typeof issue[field] === "string") &&
@@ -140,7 +143,22 @@ function isQueueItem(value: unknown): boolean {
     Number.isInteger(rejections) &&
     rejections >= 0 &&
     (lastRejectionReason === undefined || typeof lastRejectionReason === "string") &&
-    (rework === undefined || (isRecord(rework) && typeof rework["reason"] === "string" && [undefined, "passed", "covered", "failed"].includes(rework["result"] as string | undefined)))
+    (rework === undefined || (isRecord(rework) && typeof rework["reason"] === "string" && [undefined, "passed", "covered", "failed"].includes(rework["result"] as string | undefined))) &&
+    (pull === undefined || isPull(pull))
+  );
+}
+
+function isPull(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Array.isArray(value["commits"]) &&
+    value["commits"].length > 0 &&
+    value["commits"].every((commit) => typeof commit === "string") &&
+    typeof value["inspector"] === "string" &&
+    !Number.isNaN(Date.parse(String(value["since"]))) &&
+    ["pushing", "analysis", "merging", "confirming"].includes(String(value["stage"])) &&
+    (value["number"] === undefined ? value["stage"] === "pushing" : Number.isInteger(value["number"])) &&
+    (value["stage"] !== "confirming" || typeof value["merge"] === "string")
   );
 }
 

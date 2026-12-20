@@ -18,5 +18,7 @@ coverage/
 /logs/
 *.log
 /state/
+/gate/state/
+/gate/logs/
 
 .DS_Store

@@ -4,6 +4,8 @@ import { dirname, resolve } from "node:path";
 export interface TargetConfig {
   /** The target's project key on SonarQube Cloud. */
   readonly sonarProject: string;
+  /** Send fixes through pull requests to this GitHub repository, as `owner/name`. They merge only past SonarQube Cloud's quality gate. */
+  readonly gate?: { readonly repository: string };
   /** Absolute path of the target repository's main checkout. */
   readonly path: string;
   /** The same path as the config file has it, for commands shown to a person. */
@@ -29,11 +31,14 @@ export function loadTargetConfig(filePath: string): TargetConfig {
   if (typeof baseBranch !== "string" || !/^\w[\w./-]*$/.test(baseBranch) || /^night(\/|$)/.test(baseBranch)) {
     throw new Error(`${filePath}: baseBranch must be a branch name outside night/, which holds the fixes`);
   }
+  const gate = value?.["gate"] === undefined ? undefined : parseGate(filePath, value["gate"]);
+  if (gate && value?.["baseBranch"] !== undefined) throw new Error(`${filePath}: with a gate, every fix starts from main on GitHub, so baseBranch must be left out`);
   const [program, ...args] = strings(filePath, "testCommand", testCommand);
   if (!program) throw new Error(`${filePath}: testCommand must name a program`);
   const start = dirname(filePath);
   return {
     sonarProject,
+    ...(gate ? { gate } : {}),
     path: resolve(start, path),
     folder: path,
     baseBranch,
@@ -42,6 +47,16 @@ export function loadTargetConfig(filePath: string): TargetConfig {
     outOfScope: stringMap(filePath, "outOfScope", outOfScope),
     excludedImports: strings(filePath, "excludedImports", excludedImports),
   };
+}
+
+function parseGate(filePath: string, value: unknown): { repository: string } {
+  const { repository } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  if (typeof repository !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_-][\w.-]*$/.test(repository)) {
+    throw new Error(`${filePath}: gate.repository must be a GitHub repository, as owner/name`);
+  }
+  // The original project. Night Shift works only on its practice copy.
+  if (/\/3DOG_Go2-exploration(?:\.git)?$/i.test(repository)) throw new Error(`${filePath}: Night Shift never writes to ${repository}`);
+  return { repository };
 }
 
 function stringMap(filePath: string, name: string, value: unknown): Record<string, string> {

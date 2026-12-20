@@ -3,10 +3,14 @@ import { join } from "node:path";
 import { CheckpointFile } from "./checkpoint-file.ts";
 import { ChildProcesses, type Unproven } from "./child-processes.ts";
 import { systemClock, type Clock } from "./clock.ts";
+import { Gate } from "./gate.ts";
+import { GitHub } from "./github.ts";
 import { IssueQueue, type Issue, type QueueItem } from "./issue-queue.ts";
-import { nextStep, processNextIssue, type Night } from "./issue-workflow.ts";
+import { nextStep, processNextIssue } from "./issue-workflow.ts";
+import { OutageError, type Night } from "./night.ts";
 import { takeNightLock } from "./night-lock.ts";
 import { NightLog } from "./night-log.ts";
+import { SonarGate } from "./sonar-gate.ts";
 import { StateFile, type Combined, type NightPlan, type NightState } from "./state-file.ts";
 import { loadTargetConfig } from "./target-config.ts";
 import { TargetRepo } from "./target-repo.ts";
@@ -21,6 +25,10 @@ export interface NightOptions {
   readonly agents?: TirionAgentsOptions;
   readonly clock?: Clock;
   readonly signal?: AbortSignal;
+  /** The gh executable. Used only with a gate. */
+  readonly gh?: string;
+  /** Reads one page of SonarQube Cloud's API for the gate. */
+  readonly fetchSonar?: (url: URL) => Promise<unknown>;
 }
 
 /** One run, from start or resume to its last log line. */
@@ -63,6 +71,19 @@ export async function withShift<T>(
   try {
     const stateFile = new StateFile(join(stateDir, "night.json"));
     const saved = stateFile.load();
+    const config = loadTargetConfig(configPath);
+    const repo = new TargetRepo(config.path, config.baseBranch, config.gate !== undefined);
+    if (config.gate && !newPlan) throw new Error("A config with a gate needs a whole night, because SonarQube Cloud takes its time");
+    // Queues must not mix: one is about local branches, the other about pull requests of one repository.
+    if (saved && saved.repository !== config.gate?.repository) {
+      throw new Error(`${stateFile.path} belongs to ${saved.repository ?? "a target without a gate"}. Use another --state-dir`);
+    }
+    const gate = config.gate && new Gate(new GitHub(config.gate.repository, options.gh), new SonarGate(config.sonarProject, options.fetchSonar), repo, () => clock.now());
+    try {
+      gate?.verify(); // Before anything is written.
+    } catch (error) {
+      if (!(error instanceof OutageError)) throw error; // The night pauses and asks again before its first issue.
+    }
     let beat = () => {};
     const openLog = (id: string) =>
       new NightLog(logPath, id, () => {
@@ -96,16 +117,14 @@ export async function withShift<T>(
     const state = (): NightState => {
       const night = shift.plan ?? saved?.night;
       const { combined } = shift;
-      return { version: 1, runId, startedAt, queue: queue.items(), ...(night ? { night } : {}), ...(combined ? { combined } : {}) };
+      return { version: 1, runId, startedAt, queue: queue.items(), ...(night ? { night } : {}), ...(combined ? { combined } : {}), ...(config.gate ? { repository: config.gate.repository } : {}) };
     };
     const save = () => stateFile.save(state());
-    const config = loadTargetConfig(configPath);
-    const repo = new TargetRepo(config.path, config.baseBranch);
     const agents = new TirionAgents(children, { ...options.agents, signal });
     const unproven: Unproven[] = [];
     // A moved base branch makes the saved tip worthless: night/combined then starts anew.
     const combinedTip = () => (shift.combined?.base === repo.baseTip() ? shift.combined.tip : repo.baseTip());
-    const shift: Shift = { config, repo, agents, children, checkpoint, queue, log, save, signal, clock, plan, combined: saved?.combined, combinedTip, unproven, state };
+    const shift: Shift = { config, repo, agents, children, checkpoint, queue, log, save, signal, clock, plan, combined: saved?.combined, combinedTip, gate, unproven, state };
 
     if (log.has((entry) => entry.event === "run_started")) {
       const active = queue.active();

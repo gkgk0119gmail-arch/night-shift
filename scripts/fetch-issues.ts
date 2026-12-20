@@ -14,7 +14,7 @@ try {
     },
   });
   const config = loadTargetConfig(values.config);
-  const repo = new TargetRepo(config.path, config.baseBranch);
+  const repo = new TargetRepo(config.path, config.baseBranch, config.gate !== undefined);
   const issues = await fetchOpenIssues(config.sonarProject);
   const list: IssueList = {
     fetchedAt: new Date().toISOString(),

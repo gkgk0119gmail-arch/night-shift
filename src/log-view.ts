@@ -28,7 +28,7 @@ function columns(time: string, issue: string, agent: string, what: string, cost:
 }
 
 function whatHappened({ event, step, result, reason, attempt = 1, rework, message }: LogEntry): string {
-  const name = event === "step" ? (step ?? "step") : String(event).replaceAll("_", " ");
+  const name = event === "step" ? (step ?? "step").replaceAll("_", " ") : String(event).replaceAll("_", " ");
   const details = [
     ...(result === null || result === undefined ? [] : [result.replaceAll("_", " ")]),
     ...(rework ? ["(rework)"] : attempt > 1 ? [`(try ${attempt})`] : []),

@@ -26,13 +26,20 @@ const UNKNOWN_RISK = 5;
 /** Taint findings span several lines, and a fix restricts which paths a user may pass. */
 const TAINT_RISK = 9;
 
-/** Reads every open issue of a public project. Throws, rather than return a partial list, when anything looks wrong. */
-export async function fetchOpenIssues(project: string, fetchPage: (url: URL) => Promise<unknown> = fetchJson): Promise<Issue[]> {
+/**
+ * Reads every open issue of a public project's main branch, or with `pullRequest` the new ones of that pull
+ * request. Throws, rather than return a partial list, when anything looks wrong.
+ */
+export async function fetchOpenIssues(
+  project: string,
+  fetchPage: (url: URL) => Promise<unknown> = fetchJson,
+  only: { readonly pullRequest?: string } = {},
+): Promise<Issue[]> {
   const issues = new Map<string, Issue>();
   let total = 0;
   for (let page = 1; page === 1 || issues.size < total; page++) {
     const url = new URL(SEARCH_URL);
-    url.search = new URLSearchParams({ componentKeys: project, resolved: "false", ps: String(PAGE_SIZE), p: String(page) }).toString();
+    url.search = new URLSearchParams({ componentKeys: project, resolved: "false", ps: String(PAGE_SIZE), p: String(page), ...only }).toString();
     const body = asObject(await fetchPage(url));
     const paging = asObject(body["paging"]);
     const found = paging["total"];
@@ -79,6 +86,12 @@ export function issuePath({ component }: Issue): string {
   return component.slice(component.lastIndexOf(":") + 1);
 }
 
+/** The page of an issue on SonarQube Cloud. */
+export function issueUrl({ key, component }: Issue): string {
+  const project = component.slice(0, component.lastIndexOf(":"));
+  return `https://sonarcloud.io/project/issues?id=${encodeURIComponent(project)}&open=${encodeURIComponent(key)}`;
+}
+
 function risk({ rule }: Issue): number {
   if (rule.startsWith("pythonsecurity:")) return TAINT_RISK;
   return Object.hasOwn(RULE_RISK, rule) ? RULE_RISK[rule]! : UNKNOWN_RISK;
@@ -115,12 +128,12 @@ function matches(value: unknown, pattern: RegExp): value is string {
   return typeof value === "string" && pattern.test(value);
 }
 
-function asObject(value: unknown): Record<string, unknown> {
+export function asObject(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Expected a JSON object");
   return value as Record<string, unknown>;
 }
 
-async function fetchJson(url: URL): Promise<unknown> {
+export async function fetchJson(url: URL): Promise<unknown> {
   const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`SonarQube answered ${response.status} for ${url}`);
   return response.json();

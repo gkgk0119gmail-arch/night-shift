@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Issue } from "./issue-queue.ts";
+import { OutageError } from "./night.ts";
 
 /** The issue cannot be handled safely without a person. */
 export class NeedsHumanError extends Error {
@@ -17,6 +18,9 @@ export interface PreparedFix {
 }
 
 const MAIN = "refs/heads/main";
+/** With a gate, fixes start from main as it is on GitHub. The local main is never moved. */
+const REMOTE_MAIN = "refs/remotes/origin/main";
+const REMOTE_TIMEOUT_MS = 120_000;
 
 /** The branch that collects every passed fix, beside the issue branches. */
 const COMBINED = "combined";
@@ -38,20 +42,77 @@ const GIT_FINISH_MS = 5_000;
 /**
  * Git access to the target repository. Every commit happens on `night/<issue key>`, `night/<issue key>.rework`
  * or `night/combined` in a worktree beside the main checkout. The base branch is created when missing and never moved after that.
- * Nothing here checks out, commits to or pushes any other branch.
+ * Nothing here checks out or commits to any other branch. Only `pushFix` pushes, and only a `night/<issue key>` branch.
  */
 export class TargetRepo {
   readonly #root: string;
   readonly #base: string;
 
-  constructor(path: string, baseBranch: string) {
+  /** `gated` makes main on GitHub the base, instead of a local branch. */
+  constructor(path: string, baseBranch: string, gated = false) {
     this.#root = realpathSync(path);
     // Without this check, git would fall back to a repository in a parent folder, such as Night Shift's own.
     const top = git(this.#root, "rev-parse", "--show-toplevel").trim();
     if (realpathSync(top) !== this.#root) throw new Error(`${path} is not the root of a git repository`);
     git(this.#root, "rev-parse", "--verify", MAIN);
-    this.#base = `refs/heads/${baseBranch}`;
-    if (git(this.#root, "for-each-ref", this.#base) === "") git(this.#root, "branch", "--no-track", baseBranch, MAIN);
+    this.#base = gated ? REMOTE_MAIN : `refs/heads/${baseBranch}`;
+    if (!gated && git(this.#root, "for-each-ref", this.#base) === "") git(this.#root, "branch", "--no-track", baseBranch, MAIN);
+  }
+
+  /** Why origin is not exactly this GitHub repository, or undefined when it is. It looks at the push address too. */
+  originProblem(repository: string): string | undefined {
+    const urls = ["remote.origin.url", "remote.origin.pushurl"].flatMap((name) => {
+      // git exits with 1 when a setting is missing, so this asks for all of them and picks.
+      const prefix = `${name}\n`;
+      return git(this.#root, "config", "--null", "--list").split("\0").filter((entry) => entry.startsWith(prefix)).map((entry) => entry.slice(prefix.length));
+    });
+    if (urls.length === 0) return "the clone has no remote named origin";
+    const other = urls.find((url) => /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(url)?.[1]?.toLowerCase() !== repository.toLowerCase());
+    // Not quoted: an address can hold a password.
+    return other === undefined ? undefined : `the clone's origin is not ${repository} on GitHub`;
+  }
+
+  /** Reads main from GitHub. */
+  fetchMain(): void {
+    this.#remote("fetch", "--quiet", "--no-tags", "origin", `+${MAIN}:${REMOTE_MAIN}`);
+  }
+
+  /** Main on GitHub right now, without saving anything. */
+  remoteMain(): string | undefined {
+    return this.#remote("ls-remote", "origin", MAIN).split("\t")[0] || undefined;
+  }
+
+  /** The commit at the end of the issue's branch on GitHub, or undefined when there is no such branch. */
+  remoteFix(key: string): string | undefined {
+    return this.#remote("ls-remote", "origin", branchRef(key)).split("\t")[0] || undefined;
+  }
+
+  /** Pushes a fix to its own branch, only if that branch is still at `expected`, or still missing. */
+  pushFix(key: string, commit: string, expected: string | undefined): void {
+    const branch = branchRef(key);
+    this.#remote("push", "--quiet", `--force-with-lease=${branch}:${expected ?? ""}`, "origin", `${commit}:${branch}`);
+  }
+
+  /** Whether `commit` is `later` or one of its ancestors. False for a commit that is not known here yet. */
+  isPartOf(commit: string, later: string): boolean {
+    try {
+      git(this.#root, "merge-base", "--is-ancestor", commit, later);
+      return true;
+    } catch (error) {
+      if ([1, 128].includes((error as { status?: number }).status ?? 0)) return false;
+      throw error;
+    }
+  }
+
+  /** Runs a git command that talks to GitHub. Anything but a refusal by GitHub is an outage. */
+  #remote(...args: string[]): string {
+    try {
+      return git(this.#root, ...args);
+    } catch (error) {
+      const { stderr = "", message } = error as { stderr?: string; message: string };
+      const text = `git ${args[0]}: ${stderr.trim() || message}`.slice(0, 500);
+      throw stderr.includes("[remote rejected]") ? new Error(text) : new OutageError("GitHub problem", text);
+    }
   }
 
   mainTip(): string {
@@ -250,6 +311,7 @@ function git(cwd: string, ...args: string[]): string {
     env: { ...env, GIT_TERMINAL_PROMPT: "0" },
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
+    ...(["fetch", "push", "ls-remote"].includes(args[0] ?? "") ? { timeout: REMOTE_TIMEOUT_MS } : {}),
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
