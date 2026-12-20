@@ -1,0 +1,143 @@
+# Night Shift
+
+Night Shift fixes SonarQube Cloud issues in a Python repository overnight, one at a time, with one agent that writes the fix and another that tries to reject it. In the morning it leaves local branches and a report; it never pushes.
+
+## Two agents
+
+| | Fixer | Inspector |
+|---|---|---|
+| Job | Makes the smallest change that resolves one issue | Says passed or rejected, with a reason |
+| Tirion mode | `build`, access `workspace` | `ask`, access `manual` |
+| May read files | Yes | Yes |
+| May change files | Yes, in its own git worktree | No. If a file changed anyway, its verdict does not count |
+| Shell, git, subagents | No | No |
+
+Everything else is plain code: the queue, the tests, the commits, the log, the report. Plain code also rejects a fix that touches a test, touches a file out of scope, or adds a comment such as `NOSONAR`. The Inspector is asked only after the tests pass.
+
+```mermaid
+flowchart LR
+  S[SonarQube Cloud] -->|open issues| P[pick]
+  P --> F[fix: Fixer]
+  F --> T[tests and change check]
+  T --> I[inspect: Inspector]
+  I --> R[record]
+  T -->|failed| R
+  R -->|rejected once| P
+  R -->|rejected twice| H[a person]
+  R -->|passed| C[night/combined]
+  C -->|clash: one rework| P
+  C -->|rework failed| H
+```
+
+- Each fix is one commit on its own branch, `night/<issue key>`.
+- Passed fixes are joined on `night/combined`, and the tests run again after each one.
+- A passed fix that clashes there gets one rework on top of `night/combined`, on its own branch `night/<issue key>.rework`. The first branch stays as it is.
+- If the Fixer finds nothing left to change in a rework, the Inspector checks whether a neighbouring fix already resolved the issue.
+
+## Pull the plug
+
+```sh
+npm ci
+npm run crash-demo
+```
+
+This needs Node 22.18 or newer, git, and no account. It uses a temporary repository and a fake agent, so no model runs. It has been run on macOS and Linux.
+
+The demo kills Night Shift with `SIGKILL` while the Fixer is editing, and then starts it again:
+
+1. The Fixer survives the kill and keeps editing as an orphan.
+2. The restart finds the orphan and stops it.
+3. It resets the half-edited worktree.
+4. It continues from the `fix` step under the same run ID. The finished `pick` step does not run again.
+5. There is one commit, one recorded result, and `main` is untouched.
+
+It works because Omega reports a checkpoint after every step, and Night Shift writes it to disk by writing a temporary file and renaming it. Every step is safe to repeat. The tests go further: they kill the process after every file change and every external command, for a single issue, a whole night and a rework, and check the result each time.
+
+## Run a real night on your own repository
+
+You need:
+
+- [Tirion](#ai-tools-used) on your `PATH`, signed in. Check with `tirion auth status`.
+- A public project on SonarQube Cloud. Night Shift reads its issues without a token.
+- A Python repository whose main branch is called `main`, with tests.
+
+Then:
+
+1. Run `npm ci`.
+2. Clone your repository into `targets/`.
+3. Edit `night-shift.config.json`:
+   - `sonarProject`: the project key on SonarQube Cloud.
+   - `path`: the folder of your clone.
+   - `baseBranch`: where fixes start. It is created from `main` if it is missing. Your tests must be committed on it.
+   - `testCommand`: the program and its arguments.
+   - `tests`: each file the agents may change, with the test file that covers it. Other files are out of scope.
+   - `outOfScope` and `excludedImports`: what cannot be tested on this machine, and why.
+4. Run `npm run fetch-issues` to see what is in scope. No agent runs.
+5. Run `npm run night -- --hours 7 --cost-limit 20`.
+
+`state/` belongs to one target. For another target, pass another `--state-dir`.
+
+| Command | What it does |
+|---|---|
+| `npm run night` | Runs a night, or continues one that was killed. Ctrl-C ends it early and still writes the report |
+| `npm run log` | Prints the log in aligned lines. `npm run log -- --follow` follows a running night |
+| `npm run report` | Builds the last night's report again from the log and the saved state, without a model |
+| `npm run dry-run` | Handles one fake issue with a fake agent |
+| `npm test` | Runs all tests with a fake agent and a fake clock |
+
+## The first real night
+
+From 2026-12-19 22:44 to 2026-12-20 05:44, Korean time, on a robot exploration project. Most of it was waiting.
+
+| | |
+|---|---|
+| On duty | 7 h 0 min, without a break |
+| Working | 21 min |
+| Waiting | 6 h 39 min, with 14 checks of SonarQube Cloud. No new issue came |
+| Fixed | 19 of 20 issues. 7 of the 19 needed a second try |
+| For a person | 1. The fix passed the tests, and the Inspector rejected it |
+| On `night/combined` | 15 fixes: 14 of the 19, and 1 from a trial run earlier that evening |
+| Left out of it | 5 good fixes that clashed with neighbouring lines |
+| Never attempted | 19 issues in files that cannot be tested without a simulator or a GPU, or that are not Python |
+| Agent runs | 48 |
+| Cost | At least $7.44, by Tirion's estimate. The cost of 6 runs is only partly known |
+
+"Fixed" means that the tests pass and the Inspector agreed. SonarQube Cloud has not analysed these fixes, because they were not pushed.
+
+The log lines and the report of that night are in [evidence/2026-12-20](evidence/2026-12-20), unchanged. The report has the old layout. The rework, the new report layout and `npm run log` were built after that night, because of what it showed.
+
+## Safety limits
+
+- Night Shift has no push command. It commits only on branches under `night/`, in separate worktrees.
+- It stops an attempt if the target's `main` moved while the Fixer ran.
+- A rejected fix gets one retry, a clashing fix gets one rework. After that a person decides.
+- One agent run may take 15 minutes (`--timeout`).
+- No agent starts once the cost limit is reached. A run with an unknown cost counts $0.50 extra.
+- Agents and tests get only `PATH`, `HOME`, the temporary folder and `USER` from the environment, so API keys in it do not reach them.
+- Only one Night Shift can run at a time on the same state folder.
+- After a restart, it stops only processes that it can prove it started. It reports the others.
+- It does not touch a `night/` branch that holds someone else's commits.
+
+## Known limits
+
+- The rework has been tested only with the fake agent. No real night has used it yet.
+- It changes only Python files, and only files that you list with a test.
+- The tests and the Inspector can both miss a mistake. Review the branch before you push it.
+- The cost is an estimate. The limit is checked before each agent starts, so the last run can go over it.
+- The log says that the Fixer changed nothing, but not why. That happened in all 7 fixes that needed a second try.
+- An issue that went to a person is not tried again on a later night.
+- Recovery needs a `ps` that shows the arguments of a process. Some sandboxes block it. Night Shift then cannot prove that an orphan is its own, so it leaves the process alone and hands the issue to a person. The crash demo fails there.
+- A Mac with a closed lid still sleeps. The report shows such a gap as lost time.
+
+## AI tools used
+
+- **Tirion** was the main build tool and wrote the code. It also runs both agents, through `tirion --prompt`.
+- **Omega** (`@future-agi/omega-core`) runs the agents: its workflow runner gives the steps and checkpoints, and its supervisor starts the agents as subagents.
+- **SonarQube Cloud** supplies the issues, and checks this repository once it is published there.
+- **Claude** was used for planning and for reviewing. The agents also use a Claude plan, through Tirion.
+
+The original plan is in [PLAN.md](PLAN.md), in Korean.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
