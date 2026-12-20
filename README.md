@@ -139,6 +139,27 @@ From 2026-12-19 22:44 to 2026-12-20 05:44, Korean time, on a robot exploration p
 
 The log lines and the report of that night are in [evidence/2026-12-20](evidence/2026-12-20), unchanged. The report has the old layout. The rework, the new report layout and `npm run log` were built after that night, because of what it showed.
 
+## The first real trial of the gate
+
+This was a 13-minute trial, not a night. It ran on 2026-12-20 from 15:53 to 16:06, Korean time, on a public [practice copy](https://github.com/gkgk0119gmail-arch/3DOG-night-shift) of the same project. A person stopped it on purpose after the third fix.
+
+Three real pull requests were opened, passed the quality gate and were merged. SonarQube Cloud then closed each issue on `main` as fixed.
+
+| Pull request | Issue | Opened | Gate passed | Merged | Issue closed on `main` |
+|---|---|---|---|---|---|
+| [#1](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/1) | `ariadne3d/ground_truth_node_manager.py:71`, python:S1656 | 15:56:12 | 15:57:17, after 65 s | 15:57:20 | 15:58:25, after 65 s |
+| [#2](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/2) | `ariadne3d/utils.py:45`, python:S6729 | 16:00:12 | 16:01:17, after 65 s | 16:01:20 | 16:02:25, after 64 s |
+| [#3](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/3) | `ariadne3d/utils.py:119`, python:S6729 | 16:03:22 | 16:04:26, after 64 s | 16:04:30 | 16:05:34, after 64 s |
+
+The times are when Night Shift logged each step. It asks SonarQube Cloud about once a minute, so the analyses themselves may have been faster.
+
+- Working: 7 min. Waiting for SonarQube Cloud: 6 min.
+- 7 agent runs, at least $0.63 by Tirion's estimate. The cost of 1 run is only partly known.
+- No fix was rejected, and there was no outage.
+- A fourth fix was committed locally when the trial was stopped. It was not pushed.
+
+The log and the report are in [evidence/2026-12-20-gate-trial-13-min-stopped](evidence/2026-12-20-gate-trial-13-min-stopped), unchanged. The report calls the trial a night, because it uses the same template.
+
 ## Safety limits
 
 - Without the gate, Night Shift pushes nothing. It commits only on branches under `night/`, in separate worktrees.
@@ -165,7 +186,9 @@ With the gate, also:
 ## Known limits
 
 - The rework has been tested only with the fake agent. No real night has used it yet.
-- **The gate is not proven yet.** It has been tested only with a fake GitHub and a fake SonarQube Cloud. Their answers copy the form of real public ones. Only `npm run gate:check` has run against the real services. No real pull request has been opened or merged, and how long real analyses take is not known.
+- **The gate is only partly proven.** The trial showed the good path, with three small fixes. These cases have been tested only with a fake GitHub and a fake SonarQube Cloud: a failed gate, a new issue in a pull request, a retry on the same pull request, closing a pull request, an issue that stays open after the merge, a late analysis, an outage, and a kill while a pull request is under way. No whole night has run with the gate yet.
+- With the gate, fixes are merged without a person looking at them first.
+- Merged `night/` branches stay on GitHub, because Night Shift deletes none.
 - The tests run code that the Fixer wrote, as your user and with network access. That code is checked for scope and suppressions before the tests run, but not for intent. The agents cannot run `gh`, but such code could.
 - With the gate, one pull request that is never analysed holds up the rest of the night.
 - It changes only Python files, and only files that you list with a test.
