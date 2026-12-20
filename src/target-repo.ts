@@ -21,6 +21,14 @@ const MAIN = "refs/heads/main";
 /** The branch that collects every passed fix, beside the issue branches. */
 const COMBINED = "combined";
 
+/**
+ * The branch name under `night/` for an issue's fix or its rework. The rework has its own branch, so the
+ * first fix stays intact. An issue key cannot contain a dot, so the two never mix.
+ */
+export function fixBranch(key: string, rework: boolean): string {
+  return rework ? `${key}.rework` : key;
+}
+
 const EMAIL = "night-shift@localhost";
 const IDENTITY = ["-c", "user.name=Night Shift Fixer", "-c", `user.email=${EMAIL}`];
 
@@ -28,8 +36,8 @@ const IDENTITY = ["-c", "user.name=Night Shift Fixer", "-c", `user.email=${EMAIL
 const GIT_FINISH_MS = 5_000;
 
 /**
- * Git access to the target repository. Every commit happens on `night/<issue key>` or `night/combined`
- * in a worktree beside the main checkout. The base branch is created when missing and never moved after that.
+ * Git access to the target repository. Every commit happens on `night/<issue key>`, `night/<issue key>.rework`
+ * or `night/combined` in a worktree beside the main checkout. The base branch is created when missing and never moved after that.
  * Nothing here checks out, commits to or pushes any other branch.
  */
 export class TargetRepo {
@@ -85,24 +93,45 @@ export class TargetRepo {
     return { worktree, base, commit: undefined };
   }
 
-  /** Opens the issue's worktree, creating it and its branch when missing. */
-  openWorktree(key: string): string {
+  /**
+   * Readies the branch and worktree of an issue's rework, which starts from `tip`, the end of night/combined.
+   * A rework commit on exactly that tip is kept. The branch of the first fix is not touched.
+   */
+  prepareRework(key: string, tip: string): PreparedFix {
+    const worktree = this.openWorktree(key, true);
+    const head = this.head(worktree);
+    // Everything above the base came from night/combined or is the rework itself, so Night Shift committed all of it.
+    if (this.#hasOthersCommits(worktree, this.#base)) throw new NeedsHumanError(`Branch night/${fixBranch(key, true)} has commits that Night Shift did not make`);
+    if (head !== tip && this.#findFix(key, true)?.commit === head && this.parent(head) === tip) {
+      this.reset(worktree, head);
+      return { worktree, base: tip, commit: head };
+    }
+    this.reset(worktree, tip);
+    return { worktree, base: tip, commit: undefined };
+  }
+
+  /** Opens the worktree of the issue's fix, or of its rework, creating it and its branch when missing. */
+  openWorktree(key: string, rework = false): string {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(key) || key === COMBINED) throw new NeedsHumanError(`Issue key is not usable as a branch name: ${key}`);
-    return this.#open(key);
+    return this.#open(fixBranch(key, rework));
   }
 
   /** The fix commit on an issue's branch, or undefined when the branch or the commit is gone. */
-  fixCommit(key: string): string | undefined {
-    return git(this.#root, "for-each-ref", branchRef(key)) === "" ? undefined : this.#findFix(key)?.commit;
+  fixCommit(key: string, rework = false): string | undefined {
+    return git(this.#root, "for-each-ref", branchRef(fixBranch(key, rework))) === "" ? undefined : this.#findFix(key, rework)?.commit;
   }
 
   /** Opens the worktree of `night/combined` with the branch at `tip`. Refuses to drop anyone else's commits. */
   openCombined(tip: string): string {
     const worktree = this.#open(COMBINED);
-    const committers = git(worktree, "log", "--format=%ce", `${tip}..HEAD`).split("\n").filter(Boolean);
-    if (committers.some((email) => email !== EMAIL)) throw new NeedsHumanError("Branch night/combined has commits that Night Shift did not make");
+    if (this.#hasOthersCommits(worktree, tip)) throw new NeedsHumanError("Branch night/combined has commits that Night Shift did not make");
     this.reset(worktree, tip);
     return worktree;
+  }
+
+  #hasOthersCommits(worktree: string, since: string): boolean {
+    const committers = git(worktree, "log", "--format=%ce", `${since}..HEAD`).split("\n").filter(Boolean);
+    return committers.some((email) => email !== EMAIL);
   }
 
   /** Adds a commit on top of the worktree's branch. `empty` means the branch already has the change. */
@@ -117,15 +146,15 @@ export class TargetRepo {
     }
   }
 
-  #open(key: string): string {
-    const worktree = join(`${this.#root}-worktrees`, key);
+  #open(name: string): string {
+    const worktree = join(`${this.#root}-worktrees`, name);
     if (!existsSync(worktree)) {
       git(this.#root, "worktree", "prune");
-      const exists = git(this.#root, "for-each-ref", branchRef(key)) !== "";
-      if (exists) git(this.#root, "worktree", "add", "--quiet", worktree, `night/${key}`);
-      else git(this.#root, "worktree", "add", "--quiet", "--no-track", "-b", `night/${key}`, worktree, this.#base);
+      const exists = git(this.#root, "for-each-ref", branchRef(name)) !== "";
+      if (exists) git(this.#root, "worktree", "add", "--quiet", worktree, `night/${name}`);
+      else git(this.#root, "worktree", "add", "--quiet", "--no-track", "-b", `night/${name}`, worktree, this.#base);
     }
-    this.#assertOnBranch(worktree, key);
+    this.#assertOnBranch(worktree, name);
     this.#waitForIndex(worktree);
     return worktree;
   }
@@ -142,8 +171,8 @@ export class TargetRepo {
   }
 
   /** Commits everything in the worktree as the issue's fix. Returns undefined when nothing changed. */
-  commitFix(worktree: string, issue: Issue, attempt: number): string | undefined {
-    this.#assertOnBranch(worktree, issue.key);
+  commitFix(worktree: string, issue: Issue, attempt: number, rework = false): string | undefined {
+    this.#assertOnBranch(worktree, fixBranch(issue.key, rework));
     if (this.isClean(worktree)) return undefined;
     git(worktree, "add", "--all");
     git(
@@ -185,20 +214,20 @@ export class TargetRepo {
     return git(cwd, "rev-parse", "--verify", `${ref}^{commit}`).trim();
   }
 
-  #assertOnBranch(worktree: string, key: string): void {
+  #assertOnBranch(worktree: string, name: string): void {
     const top = realpathSync(git(worktree, "rev-parse", "--show-toplevel").trim());
     const branch = git(worktree, "rev-parse", "--symbolic-full-name", "HEAD").trim();
-    if (top !== worktree || branch !== branchRef(key)) {
-      throw new NeedsHumanError(`${worktree} is not a worktree on branch night/${key}`);
+    if (top !== worktree || branch !== branchRef(name)) {
+      throw new NeedsHumanError(`${worktree} is not a worktree on branch night/${name}`);
     }
   }
 
-  #findFix(key: string): { commit: string; attempt: number } | undefined {
+  #findFix(key: string, rework = false): { commit: string; attempt: number } | undefined {
     const trailer = (name: string) => `%(trailers:key=${name},valueonly,separator=%x2C)`;
     const log = git(
       this.#root,
       ...["log", `--format=%H|${trailer("Night-Shift-Issue")}|${trailer("Night-Shift-Attempt")}`],
-      ...["--fixed-strings", `--grep=Night-Shift-Issue: ${key}`, branchRef(key)],
+      ...["--fixed-strings", `--grep=Night-Shift-Issue: ${key}`, branchRef(fixBranch(key, rework))],
     );
     for (const line of log.split("\n")) {
       const [commit, issueKey, attempt] = line.split("|");
@@ -208,8 +237,8 @@ export class TargetRepo {
   }
 }
 
-function branchRef(key: string): string {
-  return `refs/heads/night/${key}`;
+function branchRef(name: string): string {
+  return `refs/heads/night/${name}`;
 }
 
 function git(cwd: string, ...args: string[]): string {

@@ -6,8 +6,8 @@ import { writeReport } from "./report.ts";
 import { setAsideUnproven, withShift, type NightOptions, type Shift } from "./run-night.ts";
 import { scopeProblem } from "./scope.ts";
 import { fetchOpenIssues, sortIssues } from "./sonar-issues.ts";
-import type { NightPlan } from "./state-file.ts";
-import { NeedsHumanError } from "./target-repo.ts";
+import { CLASH, clashes, CONFLICT, type Combined, type CombinedFix, type NightPlan } from "./state-file.ts";
+import { fixBranch, NeedsHumanError } from "./target-repo.ts";
 
 export interface WholeNightOptions extends Omit<NightOptions, "issues"> {
   readonly reportsDir: string;
@@ -40,7 +40,7 @@ export function runWholeNight(options: WholeNightOptions): Promise<string> {
       const stopped = options.signal?.aborted === true;
       shift.log.write({ event: "night_ended", result: stopped ? "stopped" : "ok", message: stopped ? "Stopped by a person before the planned end" : "Reached the planned end" });
     }
-    return writeReport(reportsDir, shift.log.path, shift.state());
+    return writeReport(reportsDir, shift.log.path, shift.state(), shift.config.folder);
   });
 }
 
@@ -62,6 +62,7 @@ async function work(shift: PlannedShift, fetchIssues: (project: string) => Promi
 
   while (!signal?.aborted) {
     if (await combineNext(working)) continue;
+    requestReworks(working);
     const now = clock.now();
     if (now < end && now >= Date.parse(shift.plan.nextCheck)) {
       failedChecks = (await check(working, fetchIssues, failedChecks)) ? 0 : failedChecks + 1;
@@ -116,7 +117,7 @@ async function attempt(shift: PlannedShift): Promise<string | undefined> {
     if (error instanceof HeldError) return error.kind === "trouble" ? error.message : undefined;
     const message = describeError(error);
     const active = queue.active();
-    log.write({ event: "failure", issueKey: active?.issue.key ?? null, result: "error", message });
+    log.write({ event: "failure", issueKey: active?.issue.key ?? null, result: "error", message, ...(active?.rework ? { rework: true } : {}) });
     handOverAfterFailures(`Failed unexpectedly ${MAX_FAILURES} times. Last: ${message}`);
     return active ? undefined : message; // With no issue to blame, pause instead.
   }
@@ -147,51 +148,83 @@ async function check(shift: PlannedShift, fetchIssues: (project: string) => Prom
 }
 
 /**
+ * Queues one rework for every passed fix that clashes with night/combined, also for those an earlier night
+ * left out. It follows from the saved state alone, so after a kill it simply happens again.
+ */
+function requestReworks({ queue, combined, save }: PlannedShift): void {
+  const due = (combined?.fixes ?? []).filter(({ key, leftOut }) => {
+    const item = queue.get(key);
+    return item?.status === "done" && !item.rework && leftOut !== undefined && clashes(leftOut);
+  });
+  for (const { key, leftOut = "" } of due) queue.requestRework(key, leftOut);
+  if (due.length > 0) save();
+}
+
+/** The next passed fix that night/combined does not know yet: first fixes before reworks, as they came. */
+function nextToCombine(queue: Shift["queue"], combined: Combined): CombinedFix | undefined {
+  const waiting = queue.items().flatMap(({ issue: { key }, status, rework }): CombinedFix[] => {
+    if (status !== "done") return [];
+    const known = combined.fixes.find((fix) => fix.key === key);
+    // What passed last counts: the rework when there is a good one, otherwise the first fix.
+    if (rework?.result === "passed" || rework?.result === "covered") return known?.rework ? [] : [{ key, rework: true }];
+    return known ? [] : [{ key }];
+  });
+  return waiting.find((fix) => !fix.rework) ?? waiting[0];
+}
+
+/**
  * Adds the next passed fix to night/combined and runs the tests, or leaves it out. The branch grows from
  * the last good commit, so no set of fixes is tested twice. Returns false when there is nothing to add.
  */
 async function combineNext(shift: PlannedShift): Promise<boolean> {
   const { repo, queue, log, unproven, signal, save } = shift;
-  const passed = queue.items().filter(({ status }) => status === "done");
-  if (passed.length === 0 || unproven.some(({ issueKey }) => issueKey === null)) return false;
+  if (unproven.some(({ issueKey }) => issueKey === null)) return false;
   const base = repo.baseTip();
+  if (shift.combined && shift.combined.base !== base) queue.forgetReworks();
   const combined = shift.combined?.base === base ? shift.combined : { base, tip: base, fixes: [] };
-  const key = passed.map(({ issue }) => issue.key).find((candidate) => !combined.fixes.some((fix) => fix.key === candidate));
-  if (key === undefined) return false;
+  const next = nextToCombine(queue, combined);
+  if (next === undefined) return false;
+  const { key } = next;
+  const rework = next.rework === true;
+  const covered = queue.get(key)?.rework?.result === "covered";
 
   let tip = combined.tip;
   let leftOut: string | undefined;
   try {
-    const commit = repo.fixCommit(key);
-    if (commit === undefined) throw new NeedsHumanError(`Branch night/${key} no longer has its fix`);
+    const commit = covered ? undefined : repo.fixCommit(key, rework);
+    if (commit === undefined && !covered) throw new NeedsHumanError(`Branch night/${fixBranch(key, rework)} no longer has its fix`);
     const worktree = repo.openCombined(tip);
-    const pick = repo.cherryPick(worktree, commit);
-    if (pick === "conflict") leftOut = "It conflicts with a fix that is already in night/combined";
+    const pick = commit === undefined ? "empty" : repo.cherryPick(worktree, commit);
+    if (pick === "conflict") leftOut = CONFLICT;
     if (pick === "picked") {
       const failure = await runTests(shift, null, worktree);
       if (failure === undefined) tip = repo.head(worktree);
-      else leftOut = `Together with the fixes already in night/combined, it breaks the tests. ${failure}`;
+      else leftOut = `${CLASH} ${failure}`;
     }
     repo.reset(worktree, tip);
   } catch (error) {
     if (await stopping(signal)) return false;
     if (!(error instanceof NeedsHumanError)) {
-      log.write({ event: "failure", issueKey: key, step: "combine", result: "error", message: describeError(error) });
+      log.write({ event: "failure", issueKey: key, step: "combine", result: "error", message: describeError(error), ...(rework ? { rework } : {}) });
       if (failures(shift, key, "combine") < MAX_FAILURES) return true;
     }
     leftOut = describeError(error);
   }
   // Logged, then saved: when a kill makes this repeat, the log must not say it twice.
-  if (!log.has((entry) => entry.event === "step" && entry.step === "combine" && entry.issueKey === key)) {
-    log.write({ event: "step", step: "combine", issueKey: key, result: leftOut === undefined ? "ok" : "left_out", ...(leftOut === undefined ? {} : { message: leftOut }) });
+  const fix: CombinedFix = { key, ...(leftOut === undefined ? {} : { leftOut }), ...(rework ? { rework } : {}) };
+  if (!log.has((entry) => entry.event === "step" && entry.step === "combine" && entry.issueKey === key && (entry.rework === true) === rework)) {
+    const message = leftOut ?? (covered ? "Nothing to add: night/combined already resolves this issue" : undefined);
+    log.write({ event: "step", step: "combine", issueKey: key, result: leftOut === undefined ? "ok" : "left_out", ...(message ? { message } : {}), ...(rework ? { rework } : {}) });
   }
-  shift.combined = { base, tip, fixes: [...combined.fixes, { key, ...(leftOut === undefined ? {} : { leftOut }) }] };
+  shift.combined = { base, tip, fixes: [...combined.fixes.filter((known) => known.key !== key), fix] };
   save();
   return true;
 }
 
-function failures({ log }: Shift, key: string, step: "combine" | null): number {
-  return log.entries().filter((entry) => entry.event === "failure" && entry.issueKey === key && entry.step === step).length;
+/** Counted separately for a rework, so it does not inherit the failures of the first fix. */
+function failures({ log, queue }: Shift, key: string, step: "combine" | null): number {
+  const rework = queue.get(key)?.rework !== undefined;
+  return log.entries().filter((entry) => entry.event === "failure" && entry.issueKey === key && entry.step === step && (entry.rework === true) === rework).length;
 }
 
 /** 1, 2, 4, 8, 16, then 30 minutes. */

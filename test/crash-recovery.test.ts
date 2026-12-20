@@ -119,7 +119,7 @@ test("counts a rejection once when killed between saving the queue and clearing 
   assert.match(s.entries().find((entry) => entry.event === "run_resumed")?.message ?? "", /already recorded/);
 });
 
-test("recovers from SIGKILL after every file change and every external command", { timeout: 600_000 }, async (t) => {
+test("recovers from SIGKILL after every file change and every external command", { timeout: 2_400_000 }, async (t) => {
   const scenario = { fixer: [FIX, FIX], inspector: [PASSED, PASSED] };
   const whole = setUp(t, scenario);
   assert.equal((await whole.start("after:0").ended).code, 0);

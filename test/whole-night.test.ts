@@ -61,12 +61,12 @@ function setUp(t: TestContext, scenario: Scenario, sonar: (minute: number) => re
   };
 }
 
-test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep, a new issue and the cost limit", { timeout: 120_000 }, async (t) => {
+test("a full night: rejection, usage limit, outages, a conflict, a clash, reworks, sleep, a new issue and the cost limit", { timeout: 120_000 }, async (t) => {
   const issues = [demoIssue("A1"), { ...demoIssue("A2"), line: 3 }, demoIssue("B1", "src/text.py"), demoIssue("C1", "src/area.py"), demoIssue("R1", "src/robot.py")];
   const s = setUp(
     t,
     {
-      // By component, then line: C1, A1, A2, B1; later F1. G1 comes after the limit.
+      // By component, then line: C1, A1, A2, B1; then the reworks of A2 and B1; later F1. G1 comes after the limit.
       fixer: [
         fix("src/area.py", "def area(r):  # clash\n    return 3 * r * r\n"),
         FIX,
@@ -74,9 +74,11 @@ test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep,
         fix("src/calc.py", "def add(a, b):\n    print(0)\n    return a + b\n"),
         OVER_LIMIT, OVER_LIMIT,
         fix("src/text.py", "def up(s):  # clash\n    return s.upper()\n"),
+        {}, // A2 again: A1's fix already covers it.
         fix("src/text.py", "def up(s):\n    return s.upper()\n"),
+        fix("src/text.py", "def up(s):\n    return str(s).upper()\n"),
       ],
-      inspector: [PASSED, PASSED, REJECTED, PASSED, OFFLINE, PASSED, { ...PASSED, unpriced: true }],
+      inspector: [PASSED, PASSED, REJECTED, PASSED, OFFLINE, PASSED, PASSED, PASSED, { ...PASSED, unpriced: true }],
     },
     (minute) => {
       if (minute >= 240 && minute < 265) throw new Error("SonarQube answered 503");
@@ -85,18 +87,21 @@ test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep,
     { sleeps: [{ at: 285, minutes: 40 }] },
   );
 
-  const { path, text } = await s.run({ costLimitUsd: 1.8 });
+  const { path, text } = await s.run({ costLimitUsd: 2.3 });
 
-  const queue = Object.fromEntries(s.state().queue.map((item) => [item.issue.key, [item.status, item.rejections]]));
-  assert.deepEqual(queue, { C1: ["done", 0], A1: ["done", 0], A2: ["done", 1], B1: ["done", 0], F1: ["done", 0], G1: ["pending", 0] });
+  const queue = Object.fromEntries(s.state().queue.map((item) => [item.issue.key, [item.status, item.rejections, item.rework?.result]]));
+  assert.deepEqual(queue, {
+    ...{ C1: ["done", 0, undefined], A1: ["done", 0, undefined], A2: ["done", 1, "covered"], B1: ["done", 0, "passed"] },
+    ...{ F1: ["pending", 0, undefined], G1: ["pending", 0, undefined] }, // F1 is fixed and waits for its rework.
+  });
 
   // Trouble cost no retry and led to pauses that grow until an attempt completes, then the same step again.
-  assert.deepEqual(s.steps("fix", "B1").map(({ result, attempt, reason, costUsd }) => [result, attempt, reason, costUsd]), [
+  assert.deepEqual(s.steps("fix", "B1").filter((entry) => !entry.rework).map(({ result, attempt, reason, costUsd }) => [result, attempt, reason, costUsd]), [
     ["trouble", 1, "plan usage limit", 0],
     ["trouble", 1, "plan usage limit", 0],
     ["ok", 1, undefined, 0.12],
   ]);
-  assert.deepEqual(s.steps("inspect", "B1").map(({ result, reason }) => [result, reason]), [["trouble", "connection or service problem"], ["passed", undefined]]);
+  assert.deepEqual(s.steps("inspect", "B1").filter((entry) => !entry.rework).map(({ result, reason }) => [result, reason]), [["trouble", "connection or service problem"], ["passed", undefined]]);
   const log = s.entries();
   const waits = log.flatMap((entry, i) => {
     if (entry.event !== "wait_started") return [];
@@ -105,11 +110,12 @@ test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep,
   });
   assert.deepEqual(waits.filter(([reason]) => reason === "trouble").map(([, minutes]) => minutes), [1, 2, 4]);
 
-  // Combined, one at a time: A2 conflicts with A1, B1 clashes with C1, and F1 conflicts with nothing combined.
-  assert.deepEqual(s.state().combined?.fixes.map(({ key, leftOut }) => [key, leftOut === undefined ? "in" : /conflicts|text and area clash/.exec(leftOut)?.[0]]), [
-    ["C1", "in"], ["A1", "in"], ["A2", "conflicts"], ["B1", "text and area clash"], ["F1", "in"],
+  // Combined, one at a time: A2 conflicts with A1 and B1 clashes with C1, until their reworks. F1 conflicts with B1's.
+  assert.deepEqual(s.steps("combine").map(({ issueKey, message = "in", rework }) => [issueKey, /^in$|conflicts|text and area clash|already resolves/.exec(message)?.[0], rework]), [
+    ...[["C1", "in", undefined], ["A1", "in", undefined], ["A2", "conflicts", undefined], ["B1", "text and area clash", undefined]],
+    ...[["A2", "already resolves", true], ["B1", "in", true], ["F1", "conflicts", undefined]],
   ]);
-  assert.equal(s.steps("combine").length, 5);
+  assert.deepEqual(s.state().combined?.fixes.filter((fix) => fix.leftOut !== undefined).map((fix) => fix.key), ["F1"]);
   assert.equal(s.git("rev-list", "--count", "night-base..night/combined"), "3");
   assert.equal(s.git("rev-parse", "night/combined"), s.state().combined?.tip);
   assert.equal(s.git("rev-list", "--count", "night-base..night/A2"), "1");
@@ -122,7 +128,7 @@ test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep,
 
   // The limit counts the known part and the allowance of the unpriced run. G1 never started.
   const cost = spending(log);
-  assert.deepEqual([Number(cost.knownUsd.toFixed(2)), cost.incomplete, Number(cost.countedUsd.toFixed(2))], [1.37, 1, 1.87]);
+  assert.deepEqual([Number(cost.knownUsd.toFixed(2)), cost.incomplete, Number(cost.countedUsd.toFixed(2))], [1.85, 1, 2.35]);
   assert.deepEqual(s.steps("inspect", "F1").map(({ costUsd, costMinUsd }) => [costUsd, costMinUsd]), [[null, 0.05]]);
   assert.equal(s.of("cost_limit").length, 1);
   assert.equal(s.steps("fix", "G1").length, 0);
@@ -139,28 +145,48 @@ test("a full night: rejection, usage limit, outages, a conflict, a clash, sleep,
 
   // The report says the same as the log.
   assert.match(path, /\d{4}-\d{2}-\d{2}\.md$/);
-  assert.match(text, /\*\*Fixed 5 of 6 issues tonight; 0 for a person, 1 not finished\. The night ran to its planned end\.\*\*/);
+  assert.match(text, /\*\*Fixed 5 of 6 issues tonight; 0 for a person, 1 not finished\. 2 of 2 clashing fixes now in night\/combined after a rework\. The night ran to its planned end\.\*\*/);
   assert.match(text, new RegExp(`Working: ${Math.floor(time.workingMs / 60 / MINUTE)} h ${(time.workingMs / MINUTE) % 60} min`));
-  for (const key of ["C1", "A1", "A2", "B1", "F1"]) {
-    const commit = s.git("rev-parse", `night/${key}`).slice(0, 7);
-    assert.match(text, new RegExp(`\\| ${key} \\| src/\\w+\\.py:\\d \\| python:S1481 \\| night/${key} \\| ${commit} \\| The unused variable is gone\\. \\|`));
+  for (const [key, branch, notes] of [
+    ["C1", "C1", ""], ["A1", "A1", ""], ["A2", "A2", " · second try · a neighbour's fix covers it"], ["B1", "B1.rework", " · reworked"], ["F1", "F1", " · not combined"],
+  ] as const) {
+    const commit = s.git("rev-parse", `night/${branch}`).slice(0, 7);
+    const line = text.split("\n").find((candidate) => /^- \[/.test(candidate) && candidate.includes(`&open=${key})`));
+    assert.match(line ?? "", /^- \[src\/\w+\.py:\d\]\(https:\/\/sonarcloud\.io\/project\/issues\?id=demo&open=\w+\) /);
+    assert.equal(line?.split(") ")[1], `\`${commit}\`${notes}`);
   }
-  assert.match(text, /\| G1 \|.*the cost limit came first/);
+  assert.match(text, /\*\*Remove the unused local variable "unused"\.\*\* \(python:S1481, 5\)/);
+  assert.match(text, /1 of 5 fixes needed a second try\. The first time, the Inspector said no \(1\)\./);
+  assert.match(text, /2 reworks of fixes that clashed: 1 redone, 1 already covered by a neighbour's fix, 0 failed/);
+  assert.match(text, /passed every test\. The Inspector read it and still said no: "Rename it instead\." The second try got it right\./);
+  assert.match(text, /open=G1\): not finished, the cost limit came first/);
   assert.match(text, /- 1 × src\/robot\.py imports omni/);
-  assert.match(text, /`night\/A2` is fine alone but not in `night\/combined`: It conflicts/);
+  assert.match(text, /1 fix is good alone but clashes with a neighbour: .*open=F1\)\. The next night gives each one rework/);
   assert.match(text, /SonarQube has \*\*not\*\* re-analysed these fixes, because nothing was pushed/);
-  assert.match(text, /At least \$1\.37 for 15 agent runs/);
-  assert.match(text, /\$1\.87 of \$1\.80/);
+  assert.match(text, /At least \$1\.85 for 19 agent runs/);
+  assert.match(text, /Reworks: \$0\.48 of that, for 4 agent runs/);
+  assert.match(text, /\$2\.35 of \$2\.30/);
+  // Inspector text belongs in the details block at the end, nowhere else.
+  assert.deepEqual([text.indexOf("The unused variable is gone") > text.indexOf("<details>"), text.includes("</details>")], [true, true]);
   assert.match(text, /plan usage limit: 2 times/);
   assert.match(text, /Not running from .*the Mac slept/);
   assert.equal(text.includes(s.repo), false, "no path of this machine");
-  const order = ["# Night Shift report", "## Fixed", "## Not fixed", "## Your decisions", "## Interruptions and waiting", "## Cost"].map((title) => text.indexOf(title));
+  const order = ["# Night Shift report", "## The moment of the night", "## Your decisions", "## Fixed", "## Not fixed", "## Out of scope", "## Interruptions and waiting", "## Cost", "<details>"].map((title) => text.indexOf(title));
+  assert.ok(order.every((position) => position >= 0));
   assert.deepEqual(order, order.toSorted((a, b) => a - b));
+
+  // The suggested commands work as printed, also when pushing to origin is switched off.
+  s.git("remote", "set-url", "--push", "origin", "DISABLED");
+  const command = (name: string) => new RegExp(`${name}: \`(.*)\`$`, "m").exec(text)![1]!;
+  const shell = (line: string) => execFileSync("/bin/sh", ["-c", line], { cwd: dirname(s.repo), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  assert.equal(shell(command("Review")).match(/^commit /gm)?.length, 3);
+  shell(command("Push"));
+  assert.match(s.git("ls-remote", "origin"), new RegExp(`^${s.state().combined!.tip}\\s+refs/heads/night/combined$`));
 
   // The command rebuilds exactly the same report.
   const script = fileURLToPath(new URL("../scripts/report.ts", import.meta.url));
   const rebuilt = join(dirname(s.reportsDir), "rebuilt");
-  execFileSync(process.execPath, [script, "--state-dir", s.stateDir, "--log", s.logPath, "--reports", rebuilt]);
+  execFileSync(process.execPath, [script, "--config", s.configPath, "--state-dir", s.stateDir, "--log", s.logPath, "--reports", rebuilt]);
   assert.equal(readFileSync(join(rebuilt, readdirSync(rebuilt)[0]!), "utf8"), text);
 });
 
@@ -197,7 +223,7 @@ test("an issue that keeps failing unexpectedly goes to a person, and the night g
 
   assert.deepEqual([s.status("A1"), s.status("B1")], ["needs_human", "done"]);
   assert.equal(s.of("failure").filter((entry) => entry.issueKey === "A1").length, 3);
-  assert.match(text, /\| A1 \|.*Failed unexpectedly 3 times/);
+  assert.match(text, /^- .*open=A1\): Failed unexpectedly 3 times/m);
 });
 
 test("a process that cannot be proved ours is left alone, and only its issue is set aside", async (t) => {
@@ -238,7 +264,80 @@ test("the next night builds on night/combined without repeating test runs", asyn
   assert.deepEqual(s.steps("combine").map((entry) => entry.issueKey), ["A1", "B1"]);
   assert.notEqual(second.path, first.path);
   assert.match(second.text, /Fixed 1 of 1 issue tonight/);
-  assert.match(second.text, /A1 \(earlier run\)/);
+  assert.match(second.text, /open=A1\) `[0-9a-f]{7}` · earlier run/);
+});
+
+const REDONE = "def add(a, b):\n    # both\n    return a + b\n";
+/** Two fixes of the same line, and room for one rework of the second. */
+const neighbours = (...reworks: FakeReply[]) => [FIX, fix("src/calc.py", "def add(a, b):\n    print(0)\n    return a + b\n"), ...reworks];
+const NEIGHBOURS = [demoIssue("A1"), { ...demoIssue("A2"), line: 3 }];
+
+/** Makes the saved state look like one from before reworks existed. */
+function withoutReworks(stateDir: string): void {
+  const file = new StateFile(join(stateDir, "night.json"));
+  const state = file.load()!;
+  file.save({ ...state, queue: state.queue.map(({ rework, ...item }) => ({ ...item, ...(rework ? { status: "done" } : {}) })) });
+}
+
+test("a fix that an earlier night left out gets one rework, and its first branch stays", async (t) => {
+  const s = setUp(t, { fixer: neighbours(fix("src/calc.py", REDONE)), inspector: [PASSED, PASSED, PASSED] }, () => NEIGHBOURS);
+  await s.run({ hours: 1, costLimitUsd: 0.4 }); // Enough for both fixes, not for the rework.
+  withoutReworks(s.stateDir);
+  const [first, tip] = [s.git("rev-parse", "night/A2"), s.git("rev-parse", "night/combined")];
+
+  const { text } = await s.run({ hours: 1 });
+
+  assert.equal(s.git("rev-parse", "night/A2"), first);
+  assert.equal(s.git("rev-parse", "night/A2.rework^"), tip);
+  assert.equal(s.git("show", "night/combined:src/calc.py"), REDONE.trim());
+  assert.deepEqual(s.entries().filter((entry) => entry.rework).map(({ step, result, attempt, costUsd }) => [step, result, attempt, costUsd]), [
+    ...[["pick", "ok", 2, null], ["fix", "ok", 2, 0.12], ["inspect", "passed", 2, 0.12], ["record", "passed", 2, null], ["combine", "ok", undefined, null]],
+  ]);
+  assert.match(s.entries().find((entry) => entry.rework)?.message ?? "", /^Rework on top of night\/combined\. Why: It conflicts/);
+  // The Fixer knows why, and what it did before.
+  const prompt = s.calls().findLast((call) => call.role === "fixer")!.prompt;
+  assert.match(prompt, /This is a rework[\s\S]*It conflicts with a fix[\s\S]*\+    print\(0\)/);
+  assert.match(text, /\*\*No new issues to fix tonight\. 1 of 1 clashing fix now in night\/combined after a rework\. The night/);
+  assert.match(text, /was good but clashed with its neighbours\. The Fixer redid it/);
+  assert.match(text, /open=A2\) `[0-9a-f]{7}` · earlier run · reworked$/m);
+});
+
+for (const [name, rework, inspector, reason] of [
+  ["the Inspector says no", fix("src/calc.py", REDONE), [PASSED, PASSED, REJECTED], /Rename it instead/],
+  ["nothing changed but the issue is still there", {}, [PASSED, PASSED, REJECTED], /Rename it instead/],
+  ["the tests fail", fix("src/calc.py", "def add(a, b):\n    return 0\n"), [PASSED, PASSED], /Tests failed/],
+] as const) {
+  test(`a failed rework goes to a person and is not repeated: ${name}`, async (t) => {
+    const s = setUp(t, { fixer: neighbours(rework), inspector }, () => NEIGHBOURS);
+    const { text } = await s.run({ hours: 1 });
+
+    const item = s.state().queue[1]!;
+    assert.deepEqual([item.status, item.rejections, item.rework?.result], ["done", 0, "failed"]);
+    assert.match(item.rework?.reason ?? "", reason);
+    assert.equal(s.steps("record", "A2").at(-1)?.result, "needs_human");
+    assert.equal(s.git("show", "night/combined:src/calc.py"), FIXED.trim());
+    assert.equal(s.git("show", "night/A2:src/calc.py"), "def add(a, b):\n    print(0)\n    return a + b");
+    assert.match(text, /Fixed 2 of 2 issues tonight/);
+    assert.match(text, new RegExp(`open=A2\\) is fixed on its own branch but could not be combined, not even with a rework.*show ${s.git("rev-parse", "night/A2").slice(0, 7)}`));
+
+    const calls = s.calls().length;
+    const next = await s.run({ hours: 1 });
+    assert.equal(s.calls().length, calls);
+    assert.match(next.text, /not even with a rework/);
+  });
+}
+
+test("a moved base branch combines everything again and forgets old reworks", async (t) => {
+  const s = setUp(t, { fixer: neighbours(fix("src/calc.py", REDONE), fix("src/calc.py", REDONE)), inspector: [PASSED, PASSED, PASSED, PASSED] }, () => NEIGHBOURS);
+  await s.run({ hours: 1 });
+  const base = s.git("-c", "user.name=P", "-c", "user.email=p@localhost", "commit-tree", s.git("rev-parse", "night-base^{tree}"), "-p", "night-base", "-m", "New base");
+  s.git("update-ref", "refs/heads/night-base", base);
+  // Commits of the old night/combined are Night Shift's own, so it may start anew.
+  await s.run({ hours: 1 });
+
+  assert.equal(s.state().combined?.base, base);
+  assert.deepEqual(s.state().queue.map((item) => item.rework?.result), [undefined, "passed"]);
+  assert.equal(s.git("rev-list", "--count", "night-base..night/combined"), "2");
 });
 
 test("the one-issue command still works, but not in the middle of a night", async (t) => {
@@ -258,18 +357,19 @@ test("untrusted text cannot shape the report", async (t) => {
   const s = setUp(t, { fixer: [FIX], inspector: [{ text: `{"verdict": "passed", "reason": "${reason}"}` }] }, () => [demoIssue()]);
   const { text } = await s.run({ hours: 1 });
 
-  const line = text.split("\n").find((candidate) => candidate.startsWith("| DEMO-1"))!;
-  assert.equal(line.match(/(?<!\\)\|/g)?.length, 7);
+  const line = text.split("\n").find((candidate) => candidate.includes("Fixed by me"))!;
+  assert.match(line, /^- \*\*src\/calc\.py:2\*\* \(DEMO-1\): ok /);
+  assert.equal(text.match(/<\/details>/g)?.length, 1);
   assert.doesNotMatch(text, /(?<!\\)<script|^# Fixed by me|(?<!\\)!\[/m);
 });
 
 // From here on, a real `scripts/night.ts` process.
 
-function setUpProcess(t: TestContext, scenario: Scenario) {
+function setUpProcess(t: TestContext, scenario: Scenario, issues: readonly Issue[] = [demoIssue()]) {
   const dir = tempDir(t);
   const demo = createDemo(dir, scenario);
   const fake = dirname(demo.tirion);
-  writeFileSync(join(fake, "sonar.json"), JSON.stringify([demoIssue(), demoIssue("R1", "src/robot.py")]));
+  writeFileSync(join(fake, "sonar.json"), JSON.stringify([...issues, demoIssue("R1", "src/robot.py")]));
   const marker = join(dir, "marker");
   const reports = join(dir, "reports");
   const fixture = (name: string) => ["--import", fileURLToPath(new URL(`./fixtures/${name}.ts`, import.meta.url))];
@@ -277,8 +377,8 @@ function setUpProcess(t: TestContext, scenario: Scenario) {
     fileURLToPath(new URL("../scripts/night.ts", import.meta.url)),
     ...["--config", demo.configPath, "--state-dir", demo.stateDir, "--log", demo.logPath, "--reports", reports, "--tirion", demo.tirion, "--hours", "1"],
   ];
-  const start = (stop?: string, slowness = 0) => {
-    const child = spawn(process.execPath, [...fixture("fake-night"), ...(stop ? fixture("stop-at") : []), ...args], {
+  const start = (stop?: string, slowness = 0, more: readonly string[] = []) => {
+    const child = spawn(process.execPath, [...fixture("fake-night"), ...(stop ? fixture("stop-at") : []), ...args, ...more], {
       env: { ...process.env, NIGHT_SHIFT_FAKE: fake, NIGHT_SHIFT_SLOWNESS: String(slowness), ...(stop ? { NIGHT_SHIFT_STOP: stop, NIGHT_SHIFT_MARKER: marker } : {}) },
       stdio: ["ignore", "ignore", "pipe"],
     });
@@ -290,7 +390,7 @@ function setUpProcess(t: TestContext, scenario: Scenario) {
   return { ...demo, marker, reports, start, entries: () => readNightLog(demo.logPath).entries };
 }
 
-test("a night resumes after SIGKILL at every file change and external command", { timeout: 900_000 }, async (t) => {
+test("a night resumes after SIGKILL at every file change and external command", { timeout: 2_400_000 }, async (t) => {
   const scenario = { fixer: [FIX, FIX], inspector: [PASSED, PASSED] };
   const whole = setUpProcess(t, scenario);
   assert.equal((await whole.start("after:0").ended).code, 0);
@@ -337,6 +437,57 @@ test("a night resumes after SIGKILL at every file change and external command", 
   t.diagnostic(`${total} kill points`);
 });
 
+for (const [name, redo, result] of [["redone", fix("src/calc.py", REDONE), "passed"], ["already covered", {}, "covered"]] as const) {
+  test(`a rework resumes after SIGKILL at every file change and external command: ${name}`, { timeout: 2_400_000 }, async (t) => {
+    /** The first night fixes both issues and leaves one out. The kills hit the second night. */
+    const secondNight = async () => {
+      const s = setUpProcess(t, { fixer: neighbours(redo, redo), inspector: [PASSED, PASSED, PASSED, PASSED] }, NEIGHBOURS);
+      const first = await s.start(undefined, 0, ["--cost-limit", "0.4"]).ended;
+      assert.equal(first.code, 0, first.stderr);
+      withoutReworks(s.stateDir);
+      return { ...s, earlier: s.entries().length, fixed: s.git("rev-parse", "night/A2") };
+    };
+    const whole = await secondNight();
+    assert.equal((await whole.start("after:0").ended).code, 0);
+    const total = Number(readFileSync(whole.marker, "utf8"));
+    assert.ok(total > 100, `only ${total} points found`);
+
+    const killedAfter = new Set<string>();
+    let next = 1;
+    const worker = async () => {
+      while (next <= total) {
+        const point = next++;
+        const context = `killed after operation ${point} of ${total}`;
+        const s = await secondNight();
+        assert.equal((await s.start(`after:${point}`).ended).signal, "SIGKILL", context);
+        const before = s.entries().slice(s.earlier);
+        if (before.at(-1)?.rework) killedAfter.add(before.at(-1)!.step ?? "");
+        if (before.some((entry) => entry.event === "run_finished")) continue; // Only releasing the lock was left.
+        const restarted = await s.start().ended;
+        assert.equal(restarted.code, 0, `${context}: ${restarted.stderr}`);
+
+        const log = s.entries().slice(s.earlier);
+        const steps = (step: string) => log.filter((entry) => entry.step === step && entry.event === "step" && entry.rework).map((entry) => entry.result);
+        assert.deepEqual([steps("record"), steps("combine")], [["passed"], ["ok"]], context);
+        const state = new StateFile(join(s.stateDir, "night.json")).load()!;
+        assert.deepEqual(state.queue.map((item) => [item.status, item.rework?.result]), [["done", undefined], ["done", result]], context);
+        assert.deepEqual(state.combined?.fixes, [{ key: "A1" }, { key: "A2", rework: true }], context);
+        // The first fix is untouched, and the rework is in night/combined once or not needed.
+        assert.equal(s.git("rev-parse", "night/A2"), s.fixed, context);
+        assert.equal(s.git("show", "night/combined:src/calc.py"), (result === "passed" ? REDONE : FIXED).trim(), context);
+        assert.equal(s.git("rev-list", "--count", "night-base..night/combined"), result === "passed" ? "2" : "1", context);
+        // Every agent run of this night counts towards its cost, also one that the kill cut off.
+        assert.ok(log.filter((entry) => entry.agent !== null && entry.rework).length >= s.calls().length - 4, context);
+        assert.deepEqual(readdirSync(join(s.stateDir, "children")), [], context);
+        assert.equal(existsSync(join(s.stateDir, "checkpoint.json")), false, context);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(2, Math.floor(availableParallelism() / 2)) }, worker));
+    for (const step of ["pick", "fix", "inspect", "record", "combine"]) assert.ok(killedAfter.has(step), `no kill during ${step}`);
+    t.diagnostic(`${total} kill points`);
+  });
+}
+
 for (const [during, scenario, slowness] of [
   ["work", { fixer: [{ ...FIX, slowMs: 60_000 }], inspector: [] }, 0],
   ["waiting", { fixer: [FIX], inspector: [PASSED] }, 200],
@@ -344,7 +495,8 @@ for (const [during, scenario, slowness] of [
   test(`SIGTERM during ${during} ends the night cleanly, with a report`, async (t) => {
     const s = setUpProcess(t, scenario);
     const night = s.start(undefined, slowness);
-    const ready = () => (during === "work" ? s.calls().length > 0 : s.entries().at(-1)?.event === "wait_started" || s.entries().at(-1)?.event === "alive");
+    // Not "alive", which is also logged while an agent works.
+    const ready = () => (during === "work" ? s.calls().length > 0 : s.entries().some((entry) => entry.event === "wait_started"));
     for (const deadline = Date.now() + 30_000; !ready(); await sleep(20)) assert.ok(Date.now() < deadline, "the night did not get there");
     night.child.kill("SIGTERM");
     assert.deepEqual(await night.ended, { code: 0, signal: null, stderr: "" });

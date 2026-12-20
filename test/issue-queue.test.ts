@@ -64,6 +64,25 @@ test("hands an issue to a person at once when asked", () => {
   assert.equal(queue.pick()?.issue.key, "B");
 });
 
+test("gives a passed fix one rework, after every new issue, and keeps it done whatever happens", () => {
+  const queue = new IssueQueue();
+  queue.add([issue("A"), issue("B")]);
+  assert.throws(() => queue.requestRework("A", "clash"), /cannot get a rework/);
+  queue.pick();
+  queue.pass("A");
+  assert.equal(queue.requestRework("A", "clash").status, "pending");
+
+  assert.equal(queue.pick()?.issue.key, "B");
+  queue.reject("B", "x");
+  assert.equal(queue.pick()?.issue.key, "B");
+  queue.pass("B");
+
+  assert.equal(queue.pick()?.issue.key, "A");
+  const { status, rejections, rework } = queue.reject("A", "still clashes");
+  assert.deepEqual([status, rejections, rework], ["done", 0, { reason: "still clashes", result: "failed" }]);
+  assert.throws(() => queue.requestRework("A", "again"), /cannot get a rework/);
+});
+
 test("refuses results for an issue that is not in progress", () => {
   const queue = new IssueQueue();
   queue.add([issue("A")]);

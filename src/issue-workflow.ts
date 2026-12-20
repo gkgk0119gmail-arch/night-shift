@@ -16,7 +16,7 @@ import { issuePath } from "./sonar-issues.ts";
 import { addedSuppressions } from "./suppression.ts";
 import type { TargetConfig } from "./target-config.ts";
 import { NeedsHumanError, type TargetRepo } from "./target-repo.ts";
-import { fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type AgentReply, type Cost, type TirionAgents } from "./tirion-agents.ts";
+import { coveredTask, fixerTask, inspectorTask, inWorktreeSandbox, parseVerdict, type AgentReply, type Cost, type TirionAgents } from "./tirion-agents.ts";
 
 /** Work stopped for a reason that is not the issue's fault. The checkpoint stays, so the same step runs again later. */
 export class HeldError extends Error {
@@ -43,12 +43,16 @@ export interface Night {
   readonly signal?: AbortSignal | undefined;
   /** Called before each agent starts. It throws when none may start. */
   readonly beforeAgent?: () => void;
+  /** The tip of night/combined, where a rework starts. Without it a rework starts from the base branch. */
+  readonly combinedTip?: () => string;
 }
 
 /** What each step hands to the next. Once `outcome` is set, the steps before `record` do nothing. */
 type Progress = {
   issueKey: string | null;
   commit: string | null;
+  /** Set when a rework found nothing left to change: `commit` is then the tip of night/combined, not a fix. */
+  covered?: boolean;
   outcome: "passed" | "rejected" | "needs_human" | null;
   reason: string | null;
 };
@@ -127,32 +131,42 @@ function pick(night: Night): Progress {
   night.save();
   const path = issuePath(item.issue);
   const problem = scopeProblem(night.config, path, (file) => [night.repo.read(file)]);
-  logStep(night, item.issue.key, "pick", { result: problem ? "needs_human" : "ok", ...(problem ? { message: problem } : {}) });
+  const message = problem ?? (item.rework && `Rework on top of night/combined. Why: ${item.rework.reason}`);
+  logStep(night, item.issue.key, "pick", { result: problem ? "needs_human" : "ok", ...(message ? { message } : {}) });
   return { issueKey: item.issue.key, commit: null, outcome: problem ? "needs_human" : null, reason: problem ?? null };
 }
 
 async function fix(night: Night, progress: Progress): Promise<Progress> {
   if (!progress.issueKey || progress.outcome) return progress;
   const { repo } = night;
-  const { issue, rejections, lastRejectionReason } = current(night, progress.issueKey);
-  const attempt = rejections + 1;
+  const item = current(night, progress.issueKey);
+  const { issue, rework, lastRejectionReason } = item;
+  const attempt = attemptOf(item);
   const fail = (reason: string, cost: Cost): Progress => {
     logStep(night, issue.key, "fix", { agent: "fixer", result: "error", ...cost, message: reason });
     return { ...progress, outcome: "rejected", reason };
   };
 
   try {
-    const { worktree, base, commit: existing } = repo.prepareFix(issue.key, attempt);
+    const { worktree, base, commit: existing } =
+      rework ? repo.prepareRework(issue.key, night.combinedTip?.() ?? repo.baseTip()) : repo.prepareFix(issue.key, attempt);
     if (existing) {
       logStep(night, issue.key, "fix", { result: "ok", message: `Reused fix commit ${existing}` });
       return { ...progress, commit: existing };
     }
     const main = repo.mainTip();
-    const reply = await askAgent(night, issue.key, "fix", worktree, fixerTask(issue, issuePath(issue), lastRejectionReason));
+    const firstFix = rework && repo.fixCommit(issue.key);
+    const context = rework ? { leftOut: rework.reason, diff: firstFix ? repo.diff(repo.parent(firstFix), firstFix) : "" } : lastRejectionReason;
+    const reply = await askAgent(night, issue.key, "fix", worktree, fixerTask(issue, issuePath(issue), context));
     if (reply.error !== undefined) return fail(reply.error, reply.cost);
     if (repo.mainTip() !== main) return fail("The target's main branch moved while the Fixer ran", reply.cost);
     if (repo.head(worktree) !== base) return fail("The Fixer changed the branch history", reply.cost);
-    const commit = repo.commitFix(worktree, issue, attempt);
+    const commit = repo.commitFix(worktree, issue, attempt, rework !== undefined);
+    if (!commit && rework) {
+      // Often right: a neighbouring fix can resolve this issue too. The Inspector decides.
+      logStep(night, issue.key, "fix", { agent: "fixer", result: "ok", ...reply.cost, message: "The Fixer found nothing left to change on top of night/combined" });
+      return { ...progress, commit: base, covered: true };
+    }
     if (!commit) return fail("The Fixer changed nothing", reply.cost);
     logStep(night, issue.key, "fix", { agent: "fixer", result: "ok", ...reply.cost, message: `Created fix commit ${commit}` });
     return { ...progress, commit };
@@ -164,11 +178,11 @@ async function fix(night: Night, progress: Progress): Promise<Progress> {
 }
 
 async function inspect(night: Night, progress: Progress): Promise<Progress> {
-  const { issueKey, commit, outcome } = progress;
+  const { issueKey, commit, outcome, covered = false } = progress;
   if (!issueKey || !commit || outcome) return progress;
   const { repo } = night;
-  const { issue } = current(night, issueKey);
-  const base = repo.parent(commit);
+  const { issue, rework } = current(night, issueKey);
+  const base = covered ? commit : repo.parent(commit);
   const finish = (verdict: "passed" | "rejected", reason: string, entry: Partial<LogEvent> = {}): Progress => {
     logStep(night, issueKey, "inspect", { result: verdict, message: reason, ...entry });
     return { ...progress, outcome: verdict, reason };
@@ -181,13 +195,14 @@ async function inspect(night: Night, progress: Progress): Promise<Progress> {
   const suppressions = changed.flatMap((path) => addedSuppressions(repo.read(path, base) ?? "", repo.read(path, commit) ?? ""));
   if (suppressions.length > 0) return finish("rejected", `The fix suppresses a check instead of fixing the code: ${suppressions.join("; ")}`);
 
-  const worktree = repo.openWorktree(issueKey);
+  const worktree = repo.openWorktree(issueKey, rework !== undefined);
   repo.reset(worktree, commit);
   const failure = await runTests(night, issueKey, worktree);
   if (failure !== undefined) return finish("rejected", failure);
   repo.reset(worktree, commit); // Remove files the tests left, so the Inspector sees exactly the fix.
 
-  const reply = await askAgent(night, issueKey, "inspect", worktree, inspectorTask(issue, issuePath(issue), repo.diff(base, commit)));
+  const task = covered ? coveredTask(issue, issuePath(issue)) : inspectorTask(issue, issuePath(issue), repo.diff(base, commit));
+  const reply = await askAgent(night, issueKey, "inspect", worktree, task);
   const entry = { agent: "inspector", ...reply.cost } as const;
   if (reply.text === undefined) return finish("rejected", reply.error ?? "The Inspector failed", { ...entry, result: "error" });
   if (repo.head(worktree) !== commit || !repo.isClean(worktree)) {
@@ -202,15 +217,16 @@ function record(night: Night, progress: Progress): Progress {
   const { issueKey, outcome } = progress;
   if (!issueKey) return progress;
   // This step logs, then saves. When a kill makes it repeat, neither may happen twice.
-  const { status, rejections } = current(night, issueKey);
-  if (status !== "in_progress") return progress;
-  const attempt = rejections + 1;
+  const before = current(night, issueKey);
+  if (before.status !== "in_progress") return progress;
+  const attempt = attemptOf(before);
   const reason = progress.reason ?? "No reason given";
   const item =
-    outcome === "passed" ? night.queue.pass(issueKey)
+    outcome === "passed" ? night.queue.pass(issueKey, progress.covered)
     : outcome === "needs_human" ? night.queue.escalate(issueKey, reason)
     : night.queue.reject(issueKey, reason);
-  const result = item.status === "done" ? "passed" : item.status === "needs_human" ? "needs_human" : "rejected";
+  // A failed rework leaves the issue done, because its first fix is still good. Combining it is up to a person.
+  const result = item.rework?.result === "failed" ? "needs_human" : item.status === "done" ? "passed" : item.status === "needs_human" ? "needs_human" : "rejected";
   const logged = night.log.has((entry) => entry.event === "step" && entry.step === "record" && entry.issueKey === issueKey && entry.attempt === attempt);
   if (!logged) logStep(night, issueKey, "record", { result, attempt, message: reason });
   night.save();
@@ -252,6 +268,12 @@ function current(night: Night, key: string): QueueItem {
   return item;
 }
 
+/** Which attempt an issue is on, from 1. A rework comes after the attempt that passed. */
+function attemptOf({ rejections, rework }: QueueItem): number {
+  return rejections + (rework ? 2 : 1);
+}
+
 function logStep(night: Night, issueKey: string, step: NonNullable<LogEvent["step"]>, entry: Partial<LogEvent>): void {
-  night.log.write({ attempt: current(night, issueKey).rejections + 1, ...entry, event: "step", issueKey, step });
+  const item = current(night, issueKey);
+  night.log.write({ attempt: attemptOf(item), ...(item.rework ? { rework: true } : {}), ...entry, event: "step", issueKey, step });
 }

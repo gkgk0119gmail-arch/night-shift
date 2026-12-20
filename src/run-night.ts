@@ -103,7 +103,9 @@ export async function withShift<T>(
     const repo = new TargetRepo(config.path, config.baseBranch);
     const agents = new TirionAgents(children, { ...options.agents, signal });
     const unproven: Unproven[] = [];
-    const shift: Shift = { config, repo, agents, children, checkpoint, queue, log, save, signal, clock, plan, combined: saved?.combined, unproven, state };
+    // A moved base branch makes the saved tip worthless: night/combined then starts anew.
+    const combinedTip = () => (shift.combined?.base === repo.baseTip() ? shift.combined.tip : repo.baseTip());
+    const shift: Shift = { config, repo, agents, children, checkpoint, queue, log, save, signal, clock, plan, combined: saved?.combined, combinedTip, unproven, state };
 
     if (log.has((entry) => entry.event === "run_started")) {
       const active = queue.active();
@@ -114,12 +116,13 @@ export async function withShift<T>(
         ...{ event: "run_interrupted", issueKey, step, message: `Found at restart. Last log entry: ${log.lastTime()}` },
         // An agent may have been cut off, and its cost was never read.
         ...(agent ? { agent, costMinUsd: 0 } : {}),
+        ...(active?.rework ? { rework: true } : {}),
       });
       const leftovers = await children.stopLeftovers(); // Before anything touches a worktree.
       unproven.push(...leftovers.unproven);
       setAsideUnproven(shift);
       const from =
-        step && (!active || queue.get(active.issue.key)?.status !== "needs_human") ? `Continuing from ${step}`
+        step && (!active || queue.active()) ? `Continuing from ${step}`
         : plan ? "Continuing the night"
         : "The last attempt was already recorded";
       const stopped = leftovers.stopped.length === 0 ? "" : `; stopped leftover ${leftovers.stopped.join(", ")}`;

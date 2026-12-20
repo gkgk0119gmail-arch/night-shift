@@ -10,12 +10,25 @@ export interface Issue {
 
 export type IssueStatus = "pending" | "in_progress" | "done" | "needs_human";
 
+/** The one extra try for a passed fix that could not be added to night/combined. It starts from the tip of that branch. */
+export interface Rework {
+  /** Why the fix was left out, or, once the rework failed, why it failed. */
+  readonly reason: string;
+  /** Missing until it is over. `covered` means night/combined already resolves the issue, so there is no new commit. */
+  readonly result?: "passed" | "covered" | "failed";
+}
+
 export interface QueueItem {
   readonly issue: Issue;
   readonly status: IssueStatus;
   /** How many times the Inspector rejected a fix. A crash does not count. */
   readonly rejections: number;
   readonly lastRejectionReason?: string;
+  /**
+   * Set once the fix gets its rework, and never removed, so there is only ever one. The first fix stays
+   * good whatever happens: a finished rework always leaves the issue `done`.
+   */
+  readonly rework?: Rework;
 }
 
 /** A rejected issue is retried once; the next rejection hands it to a person. */
@@ -53,24 +66,43 @@ export class IssueQueue {
 
   /**
    * Returns the issue to work on and marks it in progress. An issue left in progress by a crash is
-   * returned again before any pending one. Returns undefined when nothing is left.
+   * returned again before any pending one, and reworks wait until every new issue had its turn.
+   * Returns undefined when nothing is left.
    */
   pick(): QueueItem | undefined {
     const items = [...this.#items.values()];
     const active = items.find((item) => item.status === "in_progress");
     if (active) return structuredClone(active);
-    const next = items.find((item) => item.status === "pending");
+    const pending = items.filter((item) => item.status === "pending");
+    const next = pending.find((item) => !item.rework) ?? pending[0];
     return next && this.#update({ ...next, status: "in_progress" });
   }
 
-  /** Records that the Inspector passed the fix. */
-  pass(key: string): QueueItem {
-    return this.#update({ ...this.#inProgress(key), status: "done" });
+  /** Queues the one rework of a passed fix. */
+  requestRework(key: string, reason: string): QueueItem {
+    const item = this.#items.get(key);
+    if (item?.status !== "done" || item.rework) throw new Error(`Issue ${key} cannot get a rework`);
+    return this.#update({ ...item, status: "pending", rework: { reason } });
   }
 
-  /** Records a rejection. The issue keeps its place for one retry, then needs a person. */
+  /** Night/combined starts anew, so reworks made for the old one mean nothing. One in progress is left alone. */
+  forgetReworks(): void {
+    for (const { rework, ...item } of this.items()) {
+      if (rework && item.status !== "in_progress") this.#update({ ...item, status: "done" });
+    }
+  }
+
+  /** Records that the Inspector passed the fix. `covered` is for a rework that had nothing left to change. */
+  pass(key: string, covered = false): QueueItem {
+    const item = this.#inProgress(key);
+    const rework = item.rework && { rework: { ...item.rework, result: covered ? "covered" : "passed" } as const };
+    return this.#update({ ...item, ...rework, status: "done" });
+  }
+
+  /** Records a rejection. The issue keeps its place for one retry, then needs a person. A rework has no retry. */
   reject(key: string, reason: string): QueueItem {
     const item = this.#inProgress(key);
+    if (item.rework) return this.#failRework(item, reason);
     const rejections = item.rejections + 1;
     return this.#update({
       ...item,
@@ -84,6 +116,7 @@ export class IssueQueue {
   escalate(key: string, reason: string): QueueItem {
     const item = this.#items.get(key);
     const unfinished = item?.status === "pending" ? item : this.#inProgress(key);
+    if (unfinished.rework) return this.#failRework(unfinished, reason);
     return this.#update({ ...unfinished, lastRejectionReason: reason, status: "needs_human" });
   }
 
@@ -100,6 +133,10 @@ export class IssueQueue {
   /** A copy of every item, in queue order. */
   items(): QueueItem[] {
     return structuredClone([...this.#items.values()]);
+  }
+
+  #failRework(item: QueueItem, reason: string): QueueItem {
+    return this.#update({ ...item, status: "done", rework: { reason, result: "failed" } });
   }
 
   #inProgress(key: string): QueueItem {

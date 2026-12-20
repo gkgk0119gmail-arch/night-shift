@@ -18,7 +18,24 @@ export interface Combined {
   readonly base: string;
   /** The last commit at which the tests passed. */
   readonly tip: string;
-  readonly fixes: readonly { readonly key: string; readonly leftOut?: string }[];
+  readonly fixes: readonly CombinedFix[];
+}
+
+export interface CombinedFix {
+  readonly key: string;
+  /** Why the fix is not in the branch. */
+  readonly leftOut?: string;
+  /** The entry is about the rework, not the first fix. */
+  readonly rework?: true;
+}
+
+/** The reasons for leaving out a fix that a rework can help with. */
+export const CONFLICT = "It conflicts with a fix that is already in night/combined";
+export const CLASH = "Together with the fixes already in night/combined, it breaks the tests.";
+
+/** Whether a fix was left out for such a reason. It reads the text, so it also works for what older nights saved. */
+export function clashes(leftOut: string): boolean {
+  return leftOut === CONFLICT || leftOut.startsWith(CLASH);
 }
 
 export interface NightState {
@@ -112,7 +129,7 @@ function isCombined(value: unknown): boolean {
 
 function isQueueItem(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { issue, status, rejections, lastRejectionReason } = value;
+  const { issue, status, rejections, lastRejectionReason, rework } = value;
   return (
     isRecord(issue) &&
     ISSUE_TEXT_FIELDS.every((field) => typeof issue[field] === "string") &&
@@ -122,7 +139,8 @@ function isQueueItem(value: unknown): boolean {
     typeof rejections === "number" &&
     Number.isInteger(rejections) &&
     rejections >= 0 &&
-    (lastRejectionReason === undefined || typeof lastRejectionReason === "string")
+    (lastRejectionReason === undefined || typeof lastRejectionReason === "string") &&
+    (rework === undefined || (isRecord(rework) && typeof rework["reason"] === "string" && [undefined, "passed", "covered", "failed"].includes(rework["result"] as string | undefined)))
   );
 }
 

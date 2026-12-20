@@ -22,8 +22,10 @@ export interface LogEvent {
   readonly from?: string;
   /** On a check: how many new issues were queued. */
   readonly added?: number;
-  /** On a step: which attempt at the issue it belongs to, from 1. */
+  /** On a step: which attempt at the issue it belongs to, from 1. A rework counts as one more. */
   readonly attempt?: number;
+  /** The entry belongs to the rework of a fix that could not be combined. */
+  readonly rework?: true;
   readonly message?: string;
 }
 
@@ -109,14 +111,15 @@ export function readNightLog(path: string): LogContents {
   const unreadableLines: number[] = [];
   for (const [index, line] of text.split("\n").entries()) {
     if (line === "") continue;
-    const entry = parseLine(line);
+    const entry = parseLogLine(line);
     if (entry) entries.push(entry);
     else unreadableLines.push(index + 1);
   }
   return { entries, unreadableLines };
 }
 
-function parseLine(line: string): LogEntry | undefined {
+/** One line as an entry, or undefined when it is not a JSON object. */
+export function parseLogLine(line: string): LogEntry | undefined {
   try {
     const value: unknown = JSON.parse(line);
     return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as LogEntry) : undefined;

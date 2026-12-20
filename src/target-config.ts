@@ -6,6 +6,8 @@ export interface TargetConfig {
   readonly sonarProject: string;
   /** Absolute path of the target repository's main checkout. */
   readonly path: string;
+  /** The same path as the config file has it, for commands shown to a person. */
+  readonly folder: string;
   /** Branch that fixes start from. Created from the target's main when missing. */
   readonly baseBranch: string;
   /** Program and arguments, run without a shell at the root of the worktree. */
@@ -29,12 +31,13 @@ export function loadTargetConfig(filePath: string): TargetConfig {
   }
   const [program, ...args] = strings(filePath, "testCommand", testCommand);
   if (!program) throw new Error(`${filePath}: testCommand must name a program`);
-  const folder = dirname(filePath);
+  const start = dirname(filePath);
   return {
     sonarProject,
-    path: resolve(folder, path),
+    path: resolve(start, path),
+    folder: path,
     baseBranch,
-    testCommand: [program.includes("/") ? resolve(folder, program) : program, ...args],
+    testCommand: [program.includes("/") ? resolve(start, program) : program, ...args],
     tests: stringMap(filePath, "tests", tests),
     outOfScope: stringMap(filePath, "outOfScope", outOfScope),
     excludedImports: strings(filePath, "excludedImports", excludedImports),
