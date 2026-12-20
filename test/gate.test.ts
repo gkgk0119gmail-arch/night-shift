@@ -243,6 +243,35 @@ test("a pull request that waits at the end goes on the next night, without a new
   assert.equal(s.github().pulls.length, 1);
 });
 
+test("a run with a fresh state folder goes on from what an earlier run with another one left", async (t) => {
+  const inspector = [PASSED, { ...PASSED, slowMs: 60_000 }, PASSED];
+  const s = setUp(t, { fixer: [FIX, fix("def up(s):\n    return s.upper()\n", "src/text.py")], inspector }, { issues: [demoIssue("A1"), demoIssue("B1", "src/text.py")] });
+
+  // The earlier run merges A1, and is stopped while the Inspector reads B1's fix.
+  const stop = new AbortController();
+  const watch = setInterval(() => {
+    if (s.calls().filter((call) => call.role === "inspector").length === 2) stop.abort();
+  }, 50);
+  t.after(() => clearInterval(watch));
+  await s.run({ signal: stop.signal });
+  clearInterval(watch);
+  const unpushed = s.git("rev-parse", "night/B1");
+  assert.deepEqual(s.state().queue.map(({ status, pull }) => [status, pull?.result]), [["done", "confirmed"], ["in_progress", undefined]]);
+  assert.equal(existsSync(join(`${s.repo}-worktrees`, "B1")), true);
+  assert.equal(s.remote("branch", "--list", "night/B1"), "");
+
+  const dir = tempDir(t);
+  const text = await s.run({ stateDir: join(dir, "state"), logPath: join(dir, "night.jsonl"), reportsDir: join(dir, "reports") });
+
+  // Only B1 is queued. Its fix is used again, and looked at again, because the new run does not know it.
+  const { queue } = new StateFile(join(dir, "state", "night.json")).load()!;
+  assert.deepEqual(queue.map(({ issue, status, rejections, pull }) => [issue.key, status, rejections, pull?.result]), [["B1", "done", 0, "confirmed"]]);
+  assert.deepEqual(s.calls().map((call) => call.role), ["fixer", "inspector", "fixer", "inspector", "inspector"]);
+  assert.equal(s.remote("rev-parse", "night/B1"), unpushed);
+  assert.deepEqual(s.github().pulls.map(({ branch, merge }) => [branch, merge !== undefined]), [["night/A1", true], ["night/B1", true]]);
+  assert.match(text, /\*\*Fixed 1 of 1 issue tonight/);
+});
+
 test("the cost limit stops the agents, not a pull request that is under way", async (t) => {
   const s = setUp(t, { fixer: [FIX], inspector: [PASSED] }, { issues: [demoIssue("A1"), demoIssue("B1", "src/text.py")] });
   await s.run({ costLimitUsd: 0.2 });
