@@ -1,5 +1,6 @@
 // Checks everything a night with a gate needs outside this machine, and says what it would be allowed to do. It only reads.
 import { parseArgs } from "node:util";
+import { cliPath } from "../src/cli-path.ts";
 import { GitHub } from "../src/github.ts";
 import { scopeProblem } from "../src/scope.ts";
 import { SonarGate } from "../src/sonar-gate.ts";
@@ -31,8 +32,8 @@ try {
       gh: { type: "string", default: "gh" },
     },
   });
-  const config = loadTargetConfig(values.config);
-  if (!config.gate) throw new Error(`${values.config} has no gate`);
+  const config = loadTargetConfig(cliPath("config", values.config));
+  if (!config.gate) throw new Error("The config has no gate");
   const { repository } = config.gate;
   const repo = new TargetRepo(config.path, config.baseBranch, true);
   const github = new GitHub(repository, values.gh);
@@ -43,7 +44,7 @@ try {
   };
 
   await check("gh sign-in", () => `signed in as ${github.login()}`);
-  await check("origin of the clone", () => refuse(repo.originProblem(repository), `${config.folder} belongs to ${repository}`));
+  await check("origin of the clone", () => refuse(repo.originProblem(repository), `The clone belongs to ${repository}`));
   await check("repository on GitHub", () => refuse(github.problem(), `${repository} is public, its default branch is main, and this account may push`));
   let main: string | undefined;
   await check("main on GitHub", () => {
