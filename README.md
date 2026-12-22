@@ -160,6 +160,20 @@ The times are when Night Shift logged each step. It asks SonarQube Cloud about o
 
 The log and the report are in [evidence/2026-12-20-gate-trial-13-min-stopped](evidence/2026-12-20-gate-trial-13-min-stopped), unchanged. The report calls the trial a night, because it uses the same template.
 
+## The first real night with the gate
+
+From 2026-12-21 02:01 to 08:39, Korean time, on the same [practice copy](https://github.com/gkgk0119gmail-arch/3DOG-night-shift). It ran 6 h 37 min without a break. A person stopped it on purpose with one Ctrl-C after the six hours; the log records it as stopped by a person before the planned end.
+
+- 17 of 18 issues were fixed, through pull requests [#4](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/4) to [#21](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/21). Each passed the quality gate, was merged, and was then confirmed closed on `main` by SonarQube Cloud.
+- Working: 15 min. Waiting for SonarQube Cloud to analyse a fix: 36 min. Waiting with nothing to do: 5 h 46 min.
+- 38 agent runs, at least $5.44 by Tirion's estimate. The cost of 11 runs is only partly known.
+
+The moment of the night: [PR #10](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/10), for `ariadne3d/eval3d.py:73`, passed the tests and the Inspector, but the quality gate failed it for new path traversal issues (pythonsecurity:S8707). It was the second try for that issue, so the pull request was closed without merging and the issue went to a person. Two minutes later, [PR #11](https://github.com/gkgk0119gmail-arch/3DOG-night-shift/pull/11), for `ariadne3d/eval3d.py:88`, failed the gate once. The Fixer got SonarQube's findings, pushed a new commit to the same pull request, and it passed on the second try.
+
+On 2026-12-22, SonarQube Cloud's public API showed the issue of PR #10 (`AaKRwZ4MJ7EgO8WEH6Oq`) as closed and fixed on `main`, since 2026-12-21 02:23 Korean time, a few seconds after PR #11 was merged. PR #11 changed the same file. The report of the night still lists it for a person, because Night Shift did not check that issue again.
+
+The log and the report are in [evidence/2026-12-21-gate-night](evidence/2026-12-21-gate-night), unchanged.
+
 ## Safety limits
 
 - Without the gate, Night Shift pushes nothing. It commits only on branches under `night/`, in separate worktrees.
@@ -186,7 +200,7 @@ With the gate, also:
 ## Known limits
 
 - The rework has been tested only with the fake agent. No real night has used it yet.
-- **The gate is only partly proven.** The trial showed the good path, with three small fixes. These cases have been tested only with a fake GitHub and a fake SonarQube Cloud: a failed gate, a new issue in a pull request, a retry on the same pull request, closing a pull request, an issue that stays open after the merge, a late analysis, an outage, and a kill while a pull request is under way. No whole night has run with the gate yet.
+- **The gate is only partly proven.** The night of 2026-12-21 proved for real a failed gate with new issues, a retry on the same pull request, and closing a pull request. These cases have been tested only with a fake GitHub and a fake SonarQube Cloud: an issue that stays open after the merge, a late analysis, an outage, and a kill while a pull request is under way.
 - With the gate, fixes are merged without a person looking at them first.
 - Merged `night/` branches stay on GitHub, because Night Shift deletes none.
 - The tests run code that the Fixer wrote, as your user and with network access. That code is checked for scope and suppressions before the tests run, but not for intent. The agents cannot run `gh`, but such code could.
@@ -206,7 +220,7 @@ With the gate, also:
 - **SonarQube Cloud** supplies the issues, and checks this repository once it is published there.
 - **Claude** was used for planning and for reviewing. The agents also use a Claude plan, through Tirion.
 
-The original plan is in [PLAN.md](PLAN.md), in Korean.
+The original plan is in [PLAN.md](PLAN.md), translated from Korean.
 
 ## License
 
