@@ -174,6 +174,8 @@ On 2026-12-22, SonarQube Cloud's public API showed the issue of PR #10 (`AaKRwZ4
 
 The log and the report are in [evidence/2026-12-21-gate-night](evidence/2026-12-21-gate-night), unchanged.
 
+The logs of all three real runs are also together in [runs/](runs).
+
 ## Safety limits
 
 - Without the gate, Night Shift pushes nothing. It commits only on branches under `night/`, in separate worktrees.
