@@ -134,7 +134,7 @@ export class GitHub {
       });
     } catch (error) {
       const { stdout = "", stderr = "", message } = error as { stdout?: string; stderr?: string; message: string };
-      const status = Number(/\(HTTP (\d{3})\)/.exec(stderr)?.[1] ?? NaN);
+      const status = Number(/\(HTTP (\d{3})\)/.exec(stderr)?.[1] ?? Number.NaN);
       const details = parseErrors(stdout);
       const text = `${stderr.trim() || message}${details ? ` ${details}` : ""}`.slice(0, 500);
       // No status means no answer: no network, no sign-in or no gh. 403 is also GitHub's rate limit.

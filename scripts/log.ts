@@ -2,6 +2,7 @@
 import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { cliPath } from "../src/cli-path.ts";
 import { AppendedLines, DEFAULT_WIDTH, formatLogLine, logHeader } from "../src/log-view.ts";
 
 const POLL_MS = 500;
@@ -19,9 +20,10 @@ try {
       follow: { type: "boolean", default: false },
     },
   });
-  if (!values.follow && !existsSync(values.log)) throw new Error(`There is no log at ${values.log}`);
+  const log = cliPath("log", values.log);
+  if (!values.follow && !existsSync(log)) throw new Error(`There is no log at ${values.log}`);
   const width = process.stdout.columns ?? DEFAULT_WIDTH;
-  const lines = new AppendedLines(values.log);
+  const lines = new AppendedLines(log);
   const print = () => {
     for (const line of lines.next()) console.log(formatLogLine(line, width));
   };

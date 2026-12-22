@@ -1,5 +1,6 @@
 // Runs Night Shift for one issue, or continues a run that was killed.
 import { parseArgs } from "node:util";
+import { cliPath } from "../src/cli-path.ts";
 import { runNight } from "../src/run-night.ts";
 import { loadIssues } from "../src/sonar-issues.ts";
 
@@ -19,10 +20,10 @@ try {
   const timeoutSeconds = Number(values.timeout);
   if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) throw new Error("--timeout must be a whole number of seconds");
   const item = await runNight({
-    configPath: values.config,
-    stateDir: values["state-dir"],
-    logPath: values.log,
-    issues: values.issues === undefined ? [] : loadIssues(values.issues),
+    configPath: cliPath("config", values.config),
+    stateDir: cliPath("state-dir", values["state-dir"]),
+    logPath: cliPath("log", values.log),
+    issues: values.issues === undefined ? [] : loadIssues(cliPath("issues", values.issues)),
     agents: { command: values.tirion, timeoutSeconds },
   });
   console.log(item ? `${item.issue.key}: ${item.status}` : "No issue left");

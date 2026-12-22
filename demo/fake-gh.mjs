@@ -4,7 +4,7 @@
 // { method, path, stderr, after: true when the request is carried out and only its answer is lost, push: true
 // when someone pushes to the pull request just before a merge }.
 import { execFileSync } from "node:child_process";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,7 +16,9 @@ const save = () => {
   renameSync(`${file}.tmp`, file);
 };
 const IDENTITY = { GIT_AUTHOR_NAME: "GitHub", GIT_AUTHOR_EMAIL: "noreply@github.com", GIT_COMMITTER_NAME: "GitHub", GIT_COMMITTER_EMAIL: "noreply@github.com" };
-const git = (...args) => execFileSync("git", args, { cwd: join(here, "remote.git"), encoding: "utf8", env: { ...process.env, ...IDENTITY }, stdio: ["ignore", "pipe", "pipe"] }).trim();
+// The same fixed folders as src/programs.ts. This file is copied away from the source, so it cannot import that.
+const GIT = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map((dir) => join(dir, "git")).find((path) => existsSync(path)) ?? "/usr/bin/git";
+const git = (...args) => execFileSync(GIT, args, { cwd: join(here, "remote.git"), encoding: "utf8", env: { ...process.env, ...IDENTITY }, stdio: ["ignore", "pipe", "pipe"] }).trim();
 
 const [command, ...args] = process.argv.slice(2);
 const options = {};

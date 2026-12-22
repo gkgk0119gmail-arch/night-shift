@@ -212,8 +212,7 @@ export function inspectorTask(issue: Issue, path: string, diff: string): string 
  * Tirion refuses `--output-schema` on the Claude plan route.
  */
 export function parseVerdict(text: string): Verdict | undefined {
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/.exec(text.trim());
-  const { verdict, reason } = parseObject(fenced?.[1] ?? text) ?? {};
+  const { verdict, reason } = parseObject(fencedBody(text.trim()) ?? text) ?? {};
   if (verdict !== "passed" && verdict !== "rejected") return undefined;
   return typeof reason === "string" && reason.trim() !== "" ? { verdict, reason } : undefined;
 }
@@ -226,6 +225,23 @@ function issueText({ key, rule, severity, message, line }: Issue, path: string):
 function describe(detail: unknown): string {
   if (typeof detail === "string" && detail !== "") return detail;
   return detail ? JSON.stringify(detail) : "no details";
+}
+
+/**
+ * The body of a text that is one code block, opened by ```` ``` ```` or ```` ```json ```` and closed by ```` ``` ````
+ * on its own line. Plain string checks, because a regular expression for this can take a long time.
+ */
+export function fencedBody(text: string): string | undefined {
+  const FENCE = "```";
+  if (!text.startsWith(FENCE) || !text.endsWith(`\n${FENCE}`)) return undefined;
+  let start = FENCE.length;
+  if (text.startsWith("json", start)) start += "json".length;
+  let blank = start;
+  while (blank < text.length && /\s/.test(text.charAt(blank))) blank++;
+  // The body starts after the last line break of the blank run, and ends before the closing line break.
+  const bodyEnd = text.length - FENCE.length - 1;
+  const opened = text.lastIndexOf("\n", Math.min(blank, bodyEnd) - 1);
+  return opened < start ? undefined : text.slice(opened + 1, bodyEnd);
 }
 
 function parseObject(text: string): Record<string, unknown> | undefined {

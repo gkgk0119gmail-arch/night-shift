@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFile
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Issue } from "../src/issue-queue.ts";
+import { programPath } from "../src/programs.ts";
 
 export interface FakeReply {
   /** Files the fake agent writes, by path in its working folder. */
@@ -63,7 +64,7 @@ export function isAlive(pid: number): boolean {
 /** Creates a tiny git repository, its config file and a fake tirion executable inside `dir`. */
 export function createDemo(dir: string, scenario: Scenario): Demo {
   const repo = join(dir, "target");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  const git = (...args: string[]) => execFileSync(programPath("git"), args, { cwd: repo, encoding: "utf8" }).trim();
   const files = {
     "src/calc.py": "def add(a, b):\n    unused = 0\n    return a + b\n",
     "src/text.py": "def up(s):\n    unused = 0\n    return s.upper()\n",

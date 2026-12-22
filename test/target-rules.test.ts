@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { scopeProblem } from "../src/scope.ts";
 import { addedSuppressions } from "../src/suppression.ts";
 import { loadTargetConfig } from "../src/target-config.ts";
-import { parseVerdict } from "../src/tirion-agents.ts";
+import { fencedBody, parseVerdict } from "../src/tirion-agents.ts";
 import { tempDir } from "./helpers.ts";
 
 const projectConfig = fileURLToPath(new URL("../night-shift.config.json", import.meta.url));
@@ -78,7 +78,7 @@ test("refuses a config that is missing or misuses a field", (t) => {
 
   for (const change of [{ sonarProject: "" }, { path: "" }, { baseBranch: "night/x" }, { baseBranch: "--force" }, { testCommand: [] }, { testCommand: "pytest" }, { tests: undefined }, { tests: [] }, { tests: { "a.py": "" } }, { outOfScope: { "a.py": 1 } }, { excludedImports: undefined }]) {
     writeFileSync(path, JSON.stringify({ ...valid, ...change }));
-    assert.throws(() => loadTargetConfig(path), /config\.json: /, JSON.stringify(change));
+    assert.throws(() => loadTargetConfig(path), /^Error: The config: /, JSON.stringify(change));
   }
 });
 
@@ -90,4 +90,20 @@ test("accepts only a complete JSON verdict", () => {
   for (const text of ["", "passed", "null", "[]", '{"verdict":"passed"}', '{"verdict":"passed","reason":" "}', '{"verdict":"PASS","reason":"x"}', 'ok {"verdict":"passed","reason":"x"}']) {
     assert.equal(parseVerdict(text), undefined, text);
   }
+});
+
+test("reads the body of a code block as the old regular expression did", () => {
+  const fence = "```";
+  assert.equal(fencedBody(`${fence}json\n{"a":1}\n${fence}`), '{"a":1}');
+  assert.equal(fencedBody(`${fence}\n{"a":1}\n${fence}`), '{"a":1}');
+  assert.equal(fencedBody(`${fence}json  \n\n{"a":1}\nb\n${fence}`), '{"a":1}\nb');
+  assert.equal(fencedBody(`${fence}json\n\n${fence}`), "");
+  for (const text of [`${fence}\n${fence}`, `${fence}json {}\n${fence}`, `${fence}jsonx\n{}\n${fence}`, `${fence}\n{}${fence}`, "{}", `x${fence}\n{}\n${fence}`]) {
+    assert.equal(fencedBody(text), undefined, text);
+  }
+  // Many blank lines and no closing fence used to make the regular expression slow. Now it is one pass.
+  const started = performance.now();
+  assert.equal(fencedBody(`${fence}${"\n".repeat(100_000)}x`), undefined);
+  assert.equal(fencedBody(`${fence}\n${"\n".repeat(100_000)}\n${fence}`), "");
+  assert.ok(performance.now() - started < 1_000);
 });

@@ -3,6 +3,7 @@ import { existsSync, realpathSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Issue } from "./issue-queue.ts";
 import { OutageError } from "./night.ts";
+import { programPath } from "./programs.ts";
 
 /** The issue cannot be handled safely without a person. */
 export class NeedsHumanError extends Error {
@@ -306,7 +307,7 @@ function git(cwd: string, ...args: string[]): string {
   // Hooks and signing from the target or the user's settings must not run or prompt overnight.
   const settings = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "core.quotePath=false"];
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
-  return execFileSync("git", [...settings, ...args], {
+  return execFileSync(programPath("git"), [...settings, ...args], {
     cwd,
     env: { ...env, GIT_TERMINAL_PROMPT: "0" },
     encoding: "utf8",

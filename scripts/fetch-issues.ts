@@ -1,6 +1,7 @@
 // Reads the target's open issues from SonarQube Cloud into state/issues.json. Needs no token.
 import { parseArgs } from "node:util";
 import { writeFileAtomicSync } from "@future-agi/omega-core";
+import { cliPath } from "../src/cli-path.ts";
 import { scopeProblem } from "../src/scope.ts";
 import { fetchOpenIssues, issuePath, sortIssues, type IssueList } from "../src/sonar-issues.ts";
 import { loadTargetConfig } from "../src/target-config.ts";
@@ -13,14 +14,15 @@ try {
       out: { type: "string", default: "state/issues.json" },
     },
   });
-  const config = loadTargetConfig(values.config);
+  const config = loadTargetConfig(cliPath("config", values.config));
+  const out = cliPath("out", values.out);
   const repo = new TargetRepo(config.path, config.baseBranch, config.gate !== undefined);
   const issues = await fetchOpenIssues(config.sonarProject);
   const list: IssueList = {
     fetchedAt: new Date().toISOString(),
     ...sortIssues(issues, (path) => scopeProblem(config, path, (file) => [repo.read(file)])),
   };
-  writeFileAtomicSync(values.out, `${JSON.stringify(list, null, 2)}\n`);
+  writeFileAtomicSync(out, `${JSON.stringify(list, null, 2)}\n`);
 
   console.log(`${issues.length} open issues: ${list.inScope.length} in scope, ${list.outOfScope.length} out of scope\n`);
   console.log("In scope, simplest first:");
