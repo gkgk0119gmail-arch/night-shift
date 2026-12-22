@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Issue } from "../src/issue-queue.ts";
+import { programPath } from "../src/programs.ts";
 import { issuePath } from "../src/sonar-issues.ts";
 import { createDemo, type Demo, type Scenario } from "./demo-target.ts";
 
@@ -84,7 +85,7 @@ export function createGateDemo(dir: string, scenario: Scenario, sonar: FakeSonar
     ...demo,
     fake,
     gh,
-    remote: (...args) => execFileSync("git", args, { cwd: bare, encoding: "utf8" }).trim(),
+    remote: (...args) => execFileSync(programPath("git"), args, { cwd: bare, encoding: "utf8" }).trim(),
     github,
     changeGitHub: (change) => {
       const now = github();
@@ -98,7 +99,7 @@ export function createGateDemo(dir: string, scenario: Scenario, sonar: FakeSonar
 export function fakeSonarApi(fake: string, now: () => number): (url: URL) => Promise<unknown> {
   const { issues, markers = {}, delayMinutes = 2 } = JSON.parse(readFileSync(join(fake, "sonar-gate.json"), "utf8")) as FakeSonar;
   const seenPath = join(fake, "sonar-seen.json");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: join(fake, "remote.git"), encoding: "utf8" });
+  const git = (...args: string[]) => execFileSync(programPath("git"), args, { cwd: join(fake, "remote.git"), encoding: "utf8" });
   const raw = (issue: Issue) => ({ ...issue, status: "OPEN" });
   const marker = ({ key }: Issue) => markers[key] ?? "unused = 0";
 
