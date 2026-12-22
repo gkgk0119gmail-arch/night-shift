@@ -40,7 +40,7 @@ export interface Unproven {
   readonly message: string;
 }
 
-interface ProcessInfo {
+export interface ProcessInfo {
   readonly pid: number;
   readonly group: number;
   readonly startedAt: number;
@@ -109,7 +109,7 @@ function jobIssue(record: string): string | null | undefined {
 /** Stops the recorded group. Returns its name, or undefined when it had already ended. */
 async function stopGroup(record: string, token: string): Promise<string | undefined> {
   const { name, createdAt } = JSON.parse(readFileSync(join(record, "job.json"), "utf8")) as { name: string; createdAt: number };
-  const [pid = NaN, claimedSeconds = NaN] = readFileSync(join(record, "process"), "utf8").trim().split(" ").map(Number);
+  const [pid = Number.NaN, claimedSeconds = Number.NaN] = readFileSync(join(record, "process"), "utf8").trim().split(" ").map(Number);
   if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(claimedSeconds)) throw new Error(`Unreadable process record: ${record}`);
 
   const processes = listProcesses();
@@ -167,11 +167,29 @@ function listProcesses(): ProcessInfo[] {
   const now = Date.now();
   const processes: ProcessInfo[] = [];
   for (const line of output.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)\s+(.*)$/.exec(line);
-    if (!match || match[3]?.startsWith("Z")) continue;
-    const [days = 0, hours = 0, minutes = 0, seconds = 0] = match.slice(4, 8).map((part) => Number(part ?? 0));
-    const elapsedMs = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000;
-    processes.push({ pid: Number(match[1]), group: Number(match[2]), startedAt: now - elapsedMs, command: match[8] ?? "" });
+    const info = parsePsLine(line, now);
+    if (info) processes.push(info);
   }
   return processes;
+}
+
+/**
+ * Reads one line of `ps -o pid= -o pgid= -o stat= -o etime= -o command=`. Returns undefined for a zombie or a line
+ * that is not a process. It splits on spaces instead of using one regular expression, which could take a long time.
+ */
+export function parsePsLine(line: string, now: number): ProcessInfo | undefined {
+  const fields: string[] = [];
+  let rest = line.trimStart();
+  for (let i = 0; i < 4; i++) {
+    const end = rest.search(/\s/);
+    if (end < 1) return undefined;
+    fields.push(rest.slice(0, end));
+    rest = rest.slice(end).trimStart();
+  }
+  const [pid = "", group = "", stat = "", etime = ""] = fields;
+  const time = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(etime);
+  if (!/^\d+$/.test(pid) || !/^\d+$/.test(group) || !time || stat.startsWith("Z")) return undefined;
+  const [days = 0, hours = 0, minutes = 0, seconds = 0] = time.slice(1, 5).map((part) => Number(part ?? 0));
+  const elapsedMs = (((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000;
+  return { pid: Number(pid), group: Number(group), startedAt: now - elapsedMs, command: rest };
 }
