@@ -220,6 +220,8 @@ With the gate, also:
 - **SonarQube Cloud** supplies the issues, and checks this repository once it is published there.
 - **Claude** was used for planning and for reviewing. The agents also use a Claude plan, through Tirion.
 
+This repository's own SonarQube Cloud project is [gkgk0119gmail-arch_night-shift](https://sonarcloud.io/project/overview?id=gkgk0119gmail-arch_night-shift).
+
 The original plan is in [PLAN.md](PLAN.md), translated from Korean.
 
 ## License
